@@ -1,4 +1,11 @@
 export const subscriptionPlans = {
+  individual: { name: 'Individual Agent', users: 1, monthlyReports: 10, amount: 3500 },
+  professional: { name: 'Professional Agent', users: 3, monthlyReports: 25, amount: 7500 },
+  'small-team': { name: 'Small Team', users: 5, monthlyReports: 50, amount: 14900 },
+  branch: { name: 'Branch', users: 10, monthlyReports: 100, amount: 24900 },
+} as const;
+
+const legacyPlans = {
   individual: { seats: 1, monthlyReports: 10 },
   'small-team': { seats: 5, monthlyReports: 25 },
   branch: { seats: 10, monthlyReports: 50 },
@@ -13,13 +20,16 @@ export const getSubscriptionMonthlyReportAllowance = (
   planId: string | null,
   seatLimit: number,
   fallback: number,
+  cycleAllowance = false,
 ) => {
-  if (planId && isSubscriptionPlanId(planId)) {
+  if (cycleAllowance && planId && isSubscriptionPlanId(planId)) {
     return subscriptionPlans[planId].monthlyReports;
   }
 
-  const legacyPlan = Object.values(subscriptionPlans).find(
-    (plan) => plan.seats === seatLimit,
-  );
-  return legacyPlan?.monthlyReports ?? fallback;
+  const legacyPlan = Object.entries(legacyPlans).find(([id]) => id === planId)
+    ?? Object.entries(legacyPlans).find(([, plan]) => plan.seats === seatLimit);
+  if (cycleAllowance && legacyPlan && isSubscriptionPlanId(legacyPlan[0])) {
+    return subscriptionPlans[legacyPlan[0]].monthlyReports;
+  }
+  return legacyPlan?.[1].monthlyReports ?? fallback;
 };

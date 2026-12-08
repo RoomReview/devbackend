@@ -4,6 +4,7 @@ import * as paymentController from '@/controllers/payment.controller';
 
 const router = Router();
 
+router.get('/subscription/plans', paymentController.getSubscriptionPlans);
 router.get('/orders', authenticate, paymentController.getOrderHistory);
 router.get('/checkout/:sessionId', authenticate, paymentController.confirmCheckout);
 router.get('/billing', authenticate, paymentController.getBilling);

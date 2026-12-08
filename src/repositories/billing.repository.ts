@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import prisma from '@config/database';
 import config from '@config/index';
 import { getSubscriptionMonthlyReportAllowance } from '@/config/subscription-plans';
+import { getExpiringLegacyReportCredits, type CreditHistoryEntry } from '@/services/legacy-report-credits';
 import type { ScoreReportUpdateInput } from '@/generated/prisma/models';
 
 export type BillingStatus = 'INCOMPLETE' | 'ACTIVE' | 'PAST_DUE' | 'CANCELED' | 'UNPAID';
@@ -14,6 +15,7 @@ export interface BillingSubscriptionRow {
   status: BillingStatus;
   planId: string | null;
   seatLimit: number;
+  cycleAllowance: boolean;
   currentPeriodEnd: Date | null;
   cancelAtPeriodEnd: boolean;
 }
@@ -44,7 +46,7 @@ export const findBillingSubscription = async (userId: string) => {
   const rows = await prisma.$queryRaw<BillingSubscriptionRow[]>`
     SELECT billing_subscription_id AS "billingSubscriptionId", user_id AS "userId",
       stripe_customer_id AS "stripeCustomerId", stripe_subscription_id AS "stripeSubscriptionId",
-      status, plan_id AS "planId", seat_limit AS "seatLimit",
+      status, plan_id AS "planId", seat_limit AS "seatLimit", cycle_allowance AS "cycleAllowance",
       current_period_end AS "currentPeriodEnd", cancel_at_period_end AS "cancelAtPeriodEnd"
     FROM billing_subscriptions WHERE user_id = ${accountUserId}::uuid LIMIT 1
   `;
@@ -55,7 +57,7 @@ export const findBillingSubscriptionByStripeId = async (stripeSubscriptionId: st
   const rows = await prisma.$queryRaw<BillingSubscriptionRow[]>`
     SELECT billing_subscription_id AS "billingSubscriptionId", user_id AS "userId",
       stripe_customer_id AS "stripeCustomerId", stripe_subscription_id AS "stripeSubscriptionId",
-      status, plan_id AS "planId", seat_limit AS "seatLimit",
+      status, plan_id AS "planId", seat_limit AS "seatLimit", cycle_allowance AS "cycleAllowance",
       current_period_end AS "currentPeriodEnd", cancel_at_period_end AS "cancelAtPeriodEnd"
     FROM billing_subscriptions WHERE stripe_subscription_id = ${stripeSubscriptionId} LIMIT 1
   `;
@@ -69,25 +71,30 @@ export const saveBillingSubscription = async (data: {
   status: BillingStatus;
   planId: string | null;
   seatLimit: number;
+  cycleAllowance: boolean;
   currentPeriodEnd: Date | null;
   cancelAtPeriodEnd: boolean;
 }) => {
   const id = randomUUID();
   await prisma.$executeRaw`
     INSERT INTO billing_subscriptions
-      (billing_subscription_id, user_id, stripe_customer_id, stripe_subscription_id, status, plan_id, seat_limit, current_period_end, cancel_at_period_end)
-    VALUES (${id}::uuid, ${data.userId}::uuid, ${data.stripeCustomerId}, ${data.stripeSubscriptionId}, ${data.status}::"BillingSubscriptionStatus", ${data.planId}, ${data.seatLimit}, ${data.currentPeriodEnd}, ${data.cancelAtPeriodEnd})
+      (billing_subscription_id, user_id, stripe_customer_id, stripe_subscription_id, status, plan_id, seat_limit, cycle_allowance, current_period_end, cancel_at_period_end)
+    VALUES (${id}::uuid, ${data.userId}::uuid, ${data.stripeCustomerId}, ${data.stripeSubscriptionId}, ${data.status}::"BillingSubscriptionStatus", ${data.planId}, ${data.seatLimit}, ${data.cycleAllowance}, ${data.currentPeriodEnd}, ${data.cancelAtPeriodEnd})
     ON CONFLICT (user_id) DO UPDATE SET
       stripe_customer_id = EXCLUDED.stripe_customer_id,
       stripe_subscription_id = EXCLUDED.stripe_subscription_id,
       status = EXCLUDED.status,
       plan_id = EXCLUDED.plan_id,
       seat_limit = EXCLUDED.seat_limit,
+      cycle_allowance = EXCLUDED.cycle_allowance OR (
+        billing_subscriptions.stripe_subscription_id = EXCLUDED.stripe_subscription_id
+        AND billing_subscriptions.cycle_allowance
+      ),
       current_period_end = EXCLUDED.current_period_end,
       cancel_at_period_end = EXCLUDED.cancel_at_period_end,
       updated_at = CURRENT_TIMESTAMP
   `;
-  return findBillingSubscription(data.userId);
+  return findBillingSubscriptionByStripeId(data.stripeSubscriptionId);
 };
 
 export const updateBillingSubscription = async (stripeSubscriptionId: string, data: {
@@ -117,13 +124,45 @@ export const consumeEarlyAccessDiscount = async (userId: string) => {
   `;
 };
 
+const lockCreditAccountSubscription = async (
+  tx: Pick<typeof prisma, '$queryRaw'>,
+  userId: string,
+  subscriptionId: string,
+) => {
+  await tx.$queryRaw`SELECT user_id FROM users WHERE user_id = ${userId}::uuid FOR NO KEY UPDATE`;
+  const subscriptions = await tx.$queryRaw<Array<{ cycleAllowance: boolean }>>`
+    SELECT cycle_allowance AS "cycleAllowance"
+    FROM billing_subscriptions
+    WHERE user_id = ${userId}::uuid AND stripe_subscription_id = ${subscriptionId}
+    FOR UPDATE
+  `;
+  return subscriptions[0];
+};
+
+const wasInvoiceGrantedInLegacyBalance = async (
+  tx: Pick<typeof prisma, '$queryRaw'>,
+  invoiceId: string | null,
+) => {
+  const [row] = await tx.$queryRaw<Array<{ granted: boolean }>>`
+    SELECT EXISTS (
+      SELECT 1 FROM billing_credit_grants WHERE stripe_invoice_id = ${invoiceId}
+    ) AS granted
+  `;
+  return row?.granted ?? false;
+};
+
 export const grantSubscriptionCredits = async (data: {
   userId: string;
+  subscriptionId: string;
   eventId: string;
   invoiceId: string | null;
   credits: number;
 }) => {
   return prisma.$transaction(async (tx) => {
+    const subscription = await lockCreditAccountSubscription(tx, data.userId, data.subscriptionId);
+    if (!subscription || subscription.cycleAllowance || await wasInvoiceGrantedInLegacyBalance(tx, data.invoiceId)) {
+      return false;
+    }
     const inserted = await tx.$executeRaw`
       INSERT INTO billing_credit_grants (billing_credit_grant_id, user_id, stripe_event_id, stripe_invoice_id, credits)
       VALUES (${randomUUID()}::uuid, ${data.userId}::uuid, ${data.eventId}, ${data.invoiceId}, ${data.credits})
@@ -133,7 +172,7 @@ export const grantSubscriptionCredits = async (data: {
 
     const existing = await tx.$queryRaw<Array<{ userCreditsId: string; balance: number }>>`
       SELECT user_credits_id AS "userCreditsId", credits_balance AS balance
-      FROM user_credits WHERE user_id = ${data.userId}::uuid LIMIT 1
+      FROM user_credits WHERE user_id = ${data.userId}::uuid FOR UPDATE
     `;
     const balanceBefore = existing[0]?.balance ?? 0;
     const userCreditsId = existing[0]?.userCreditsId ?? randomUUID();
@@ -156,6 +195,79 @@ export const grantSubscriptionCredits = async (data: {
     return true;
   });
 };
+
+const expireLegacySubscriptionBalance = async (
+  tx: Pick<typeof prisma, '$queryRaw' | '$executeRaw'>,
+  userId: string,
+) => {
+  const [credits] = await tx.$queryRaw<Array<{ id: string; balance: number }>>`
+    SELECT user_credits_id AS id, credits_balance AS balance
+    FROM user_credits WHERE user_id = ${userId}::uuid FOR UPDATE
+  `;
+  if (!credits || credits.balance <= 0) {
+    return;
+  }
+
+  const history = await tx.$queryRaw<CreditHistoryEntry[]>`
+    SELECT type::text AS type, amount, balance_after AS "balanceAfter"
+    FROM credit_transactions WHERE user_credits_id = ${credits.id}::uuid
+    ORDER BY created_at, credit_transaction_id
+  `;
+  const expired = getExpiringLegacyReportCredits(history, credits.balance);
+  if (expired === 0) {
+    return;
+  }
+
+  const remaining = credits.balance - expired;
+  await tx.$executeRaw`
+    UPDATE user_credits SET credits_balance = ${remaining}, updated_at = CURRENT_TIMESTAMP
+    WHERE user_credits_id = ${credits.id}::uuid
+  `;
+  await tx.$executeRaw`
+    INSERT INTO credit_transactions
+      (credit_transaction_id, user_credits_id, amount, type, description, balance_after, created_at, updated_at)
+    VALUES (${randomUUID()}::uuid, ${credits.id}::uuid, ${-expired}, 'SUBSCRIPTION',
+      'Expired unused subscription reports at first paid renewal under cycle allowances',
+      ${remaining}, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+  `;
+};
+
+export const grantSubscriptionPeriod = (data: {
+  userId: string;
+  subscriptionId: string;
+  invoiceId: string;
+  start: Date;
+  end: Date;
+  allowance: number;
+  isRenewal: boolean;
+}) => prisma.$transaction(async (tx) => {
+  const subscription = await lockCreditAccountSubscription(tx, data.userId, data.subscriptionId);
+  if (!subscription || (!subscription.cycleAllowance && !data.isRenewal)
+    || await wasInvoiceGrantedInLegacyBalance(tx, data.invoiceId)) {
+    return false;
+  }
+
+  const inserted = await tx.$executeRaw`
+    INSERT INTO subscription_report_periods
+      (subscription_report_period_id, user_id, stripe_subscription_id, stripe_invoice_id,
+       period_start, period_end, allowance, remaining)
+    VALUES (${randomUUID()}::uuid, ${data.userId}::uuid, ${data.subscriptionId}, ${data.invoiceId},
+      ${data.start}, ${data.end}, ${data.allowance}, ${data.allowance})
+    ON CONFLICT DO NOTHING
+  `;
+  if (inserted === 0) {
+    return false;
+  }
+
+  if (!subscription.cycleAllowance) {
+    await expireLegacySubscriptionBalance(tx, data.userId);
+    await tx.$executeRaw`
+      UPDATE billing_subscriptions SET cycle_allowance = true, updated_at = CURRENT_TIMESTAMP
+      WHERE stripe_subscription_id = ${data.subscriptionId}
+    `;
+  }
+  return true;
+});
 
 export const grantAdminReportCredits = async (data: {
   userId: string;
@@ -255,38 +367,64 @@ export const completeGeneratedReport = async (
 
     if (paidOrders.length === 0 && existingConsumption.length === 0) {
       const accountUserId = await getReportCreditAccountUserId(userId, tx);
-      const credits = await tx.$queryRaw<Array<{ userCreditsId: string; balance: number }>>`
-        SELECT user_credits_id AS "userCreditsId", credits_balance AS balance
-        FROM user_credits
-        WHERE user_id = ${accountUserId}::uuid
-        LIMIT 1
-        FOR UPDATE
+      await tx.$queryRaw`SELECT user_id FROM users WHERE user_id = ${accountUserId}::uuid FOR NO KEY UPDATE`;
+      const periods = await tx.$queryRaw<Array<{ id: string }>>`
+        UPDATE subscription_report_periods AS period
+        SET remaining = remaining - 1, updated_at = CURRENT_TIMESTAMP
+        WHERE period.subscription_report_period_id = (
+          SELECT candidate.subscription_report_period_id
+          FROM subscription_report_periods AS candidate
+          JOIN billing_subscriptions AS subscription
+            ON subscription.stripe_subscription_id = candidate.stripe_subscription_id
+          WHERE candidate.user_id = ${accountUserId}::uuid
+            AND subscription.status IN ('ACTIVE', 'PAST_DUE')
+            AND candidate.period_start <= timezone('UTC', CURRENT_TIMESTAMP)
+            AND candidate.period_end > timezone('UTC', CURRENT_TIMESTAMP)
+          ORDER BY candidate.period_start DESC LIMIT 1
+        ) AND period.remaining > 0
+        RETURNING period.subscription_report_period_id AS id
       `;
-      if (!credits[0] || credits[0].balance < 1) {
-        return false;
-      }
+      const period = periods[0];
+      if (period) {
+        await tx.$executeRaw`
+          INSERT INTO report_credit_consumptions
+            (report_credit_consumption_id, user_id, score_report_id, subscription_report_period_id)
+          VALUES (${randomUUID()}::uuid, ${userId}::uuid, ${scoreReportId}, ${period.id}::uuid)
+        `;
+      } else {
+        const credits = await tx.$queryRaw<Array<{ userCreditsId: string; balance: number }>>`
+          SELECT user_credits_id AS "userCreditsId", credits_balance AS balance
+          FROM user_credits
+          WHERE user_id = ${accountUserId}::uuid
+          LIMIT 1
+          FOR UPDATE
+        `;
+        if (!credits[0] || credits[0].balance < 1) {
+          return false;
+        }
 
-      const inserted = await tx.$executeRaw`
-        INSERT INTO report_credit_consumptions
-          (report_credit_consumption_id, user_id, score_report_id)
-        VALUES (${randomUUID()}::uuid, ${userId}::uuid, ${scoreReportId})
-        ON CONFLICT (score_report_id) DO NOTHING
-      `;
-      if (inserted > 0) {
-        const balanceAfter = credits[0].balance - 1;
-        await tx.$executeRaw`
-          UPDATE user_credits SET credits_balance = ${balanceAfter}, updated_at = CURRENT_TIMESTAMP
-          WHERE user_credits_id = ${credits[0].userCreditsId}::uuid
+        const inserted = await tx.$executeRaw`
+          INSERT INTO report_credit_consumptions
+            (report_credit_consumption_id, user_id, score_report_id)
+          VALUES (${randomUUID()}::uuid, ${userId}::uuid, ${scoreReportId})
+          ON CONFLICT (score_report_id) DO NOTHING
         `;
-        await tx.$executeRaw`
-          INSERT INTO credit_transactions
-            (credit_transaction_id, user_credits_id, amount, type, description, balance_after, created_at, updated_at)
-          VALUES (
-            ${randomUUID()}::uuid, ${credits[0].userCreditsId}::uuid, -1,
-            'DOWNLOAD', 'Generated report credit used', ${balanceAfter},
-            CURRENT_TIMESTAMP, CURRENT_TIMESTAMP
-          )
-        `;
+        if (inserted > 0) {
+          const balanceAfter = credits[0].balance - 1;
+          await tx.$executeRaw`
+            UPDATE user_credits SET credits_balance = ${balanceAfter}, updated_at = CURRENT_TIMESTAMP
+            WHERE user_credits_id = ${credits[0].userCreditsId}::uuid
+          `;
+          await tx.$executeRaw`
+            INSERT INTO credit_transactions
+              (credit_transaction_id, user_credits_id, amount, type, description, balance_after, created_at, updated_at)
+            VALUES (
+              ${randomUUID()}::uuid, ${credits[0].userCreditsId}::uuid, -1,
+              'DOWNLOAD', 'Generated report credit used', ${balanceAfter},
+              CURRENT_TIMESTAMP, CURRENT_TIMESTAMP
+            )
+          `;
+        }
       }
     }
 
@@ -306,14 +444,27 @@ export const getBillingStatus = async (userId: string) => {
     trialEndsAt: Date | null;
     creditsBalance: number | null;
     earlyAccessDiscountEligible: boolean;
+    cycleReportsRemaining: number | null;
+    cycleEndsAt: Date | null;
   }>>`
     SELECT requester.trial_started_at AS "trialStartedAt",
       requester.trial_ends_at AS "trialEndsAt",
       user_credits.credits_balance AS "creditsBalance",
-      account_user.early_access_discount_eligible AS "earlyAccessDiscountEligible"
+      account_user.early_access_discount_eligible AS "earlyAccessDiscountEligible",
+      cycle.remaining AS "cycleReportsRemaining", cycle.period_end AS "cycleEndsAt"
     FROM users AS requester
     LEFT JOIN users AS account_user ON account_user.user_id = ${accountUserId}::uuid
     LEFT JOIN user_credits ON user_credits.user_id = ${accountUserId}::uuid
+    LEFT JOIN LATERAL (
+      SELECT period.remaining, period.period_end FROM subscription_report_periods AS period
+      JOIN billing_subscriptions AS subscription
+        ON subscription.stripe_subscription_id = period.stripe_subscription_id
+      WHERE period.user_id = ${accountUserId}::uuid
+        AND subscription.status IN ('ACTIVE', 'PAST_DUE')
+        AND period.period_start <= timezone('UTC', CURRENT_TIMESTAMP)
+        AND period.period_end > timezone('UTC', CURRENT_TIMESTAMP)
+      ORDER BY period.period_start DESC LIMIT 1
+    ) AS cycle ON true
     WHERE requester.user_id = ${userId}::uuid LIMIT 1
   `;
   const trial = users[0] ?? {
@@ -321,6 +472,8 @@ export const getBillingStatus = async (userId: string) => {
     trialEndsAt: null,
     creditsBalance: 0,
     earlyAccessDiscountEligible: false,
+    cycleReportsRemaining: null,
+    cycleEndsAt: null,
   };
   const trialActive = Boolean(trial.trialEndsAt && trial.trialEndsAt > new Date());
   const monthlyReportAllowance = subscription?.status === 'ACTIVE'
@@ -328,12 +481,15 @@ export const getBillingStatus = async (userId: string) => {
       subscription.planId,
       subscription.seatLimit,
       config.stripeSubscriptionCredits,
+      subscription.cycleAllowance,
     )
     : 0;
   return {
     trial,
     trialActive,
-    creditsBalance: trial.creditsBalance ?? 0,
+    creditsBalance: (trial.creditsBalance ?? 0) + (trial.cycleReportsRemaining ?? 0),
+    cycleReportsRemaining: trial.cycleReportsRemaining,
+    cycleEndsAt: trial.cycleEndsAt,
     monthlyReportAllowance,
     earlyAccessDiscountEligible: trial.earlyAccessDiscountEligible,
     subscription: subscription ? {

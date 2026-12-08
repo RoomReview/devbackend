@@ -135,7 +135,7 @@ export const createTeamInvitation = async (ownerUserId: string, rawEmail: string
     if (usage.availableSeats < 1) {
       throw new ValidationError({
         message: seatLimit === 0
-          ? 'An active team subscription is required before inviting members'
+          ? 'Your account has no available team seats'
           : 'All team seats are occupied. Upgrade your subscription to invite more people.',
         code: 'VALIDATION_ERROR',
       });
@@ -235,6 +235,21 @@ export const acceptTeamInvitation = async (userId: string, token: string) => {
     `;
     if (users[0]?.email.toLowerCase() !== invitation.email.toLowerCase()) {
       throw new UnauthorizedError({ message: 'Sign in with the email address that received this invitation' });
+    }
+    await tx.$queryRaw`
+      SELECT user_id FROM users WHERE user_id = ${invitation.ownerUserId}::uuid FOR UPDATE
+    `;
+    const seats = await tx.$queryRaw<Array<{ canJoin: boolean }>>`
+      SELECT (subscription.status = 'ACTIVE' AND subscription.seat_limit > (
+        SELECT COUNT(*) FROM user_agency
+        WHERE agency_id = ${invitation.agencyId}::uuid
+          AND user_id NOT IN (${invitation.ownerUserId}::uuid, ${userId}::uuid)
+      )) AS "canJoin"
+      FROM billing_subscriptions AS subscription
+      WHERE subscription.user_id = ${invitation.ownerUserId}::uuid AND subscription.cycle_allowance
+    `;
+    if (seats[0]?.canJoin === false) {
+      throw new ValidationError({ message: 'This team has no available seats', code: 'VALIDATION_ERROR' });
     }
     await tx.$executeRaw`
       INSERT INTO user_agency (user_agency_id, user_id, agency_id, is_verified, created_at, updated_at)

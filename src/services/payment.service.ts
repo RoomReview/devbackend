@@ -8,11 +8,13 @@ import {
   getBillingStatus,
   hasReportCreditConsumption,
   grantSubscriptionCredits,
+  grantSubscriptionPeriod,
   consumeEarlyAccessDiscount,
   saveBillingSubscription,
   updateBillingSubscription,
 } from '@/repositories/billing.repository';
 import { enqueueScoreReportGeneration } from '@/services/score-report.service';
+import { getPaidInvoicePeriod, type StripeInvoice } from '@/services/subscription-invoice';
 import { EntityNotFoundError, InternalServerError, UnauthorizedError, ValidationError } from '@/utils/custom-error';
 import logger, { LogContext } from '@/utils/logger';
 import { findUserById } from '@/repositories/users.repository';
@@ -20,7 +22,6 @@ import { sendSubscriptionInvoiceEmail } from '@/utils/email';
 import {
   isSubscriptionPlanId,
   subscriptionPlans,
-  type SubscriptionPlanId,
   getSubscriptionMonthlyReportAllowance,
 } from '@/config/subscription-plans';
 
@@ -49,21 +50,6 @@ type StripeSubscription = {
   metadata?: Record<string, string>;
   current_period_end?: number;
   cancel_at_period_end?: boolean;
-};
-
-type StripeInvoice = {
-  id: string;
-  number?: string | null;
-  amount_paid?: number;
-  currency?: string;
-  hosted_invoice_url?: string | null;
-  invoice_pdf?: string | null;
-  subscription?: string | null;
-  parent?: {
-    subscription_details?: {
-      subscription?: string | null;
-    } | null;
-  } | null;
 };
 
 const toDate = (value?: number) => value ? new Date(value * 1000) : null;
@@ -176,43 +162,31 @@ export const createCheckout = async (scoreReportId: string, userId: string) => {
   return { order: { ...order, stripeSessionId: session.id }, checkoutUrl: session.url };
 };
 
-const pricingPlans = {
-  individual: { name: 'Individual Agent', ...subscriptionPlans.individual, amount: 3500 },
-  'small-team': { name: 'Small Team', ...subscriptionPlans['small-team'], amount: 14900 },
-  branch: { name: 'Branch', ...subscriptionPlans.branch, amount: 24900 },
-} as const;
-
-export type PricingPlanId = SubscriptionPlanId;
-
-const isPricingPlanId = (value: string): value is PricingPlanId =>
-  isSubscriptionPlanId(value);
-
 const subscriptionPlanMetadata = (metadata?: Record<string, string>) => {
   const planId = metadata?.planId;
   const seats = Number(metadata?.seats);
-  if (!planId || !isPricingPlanId(planId) || seats !== pricingPlans[planId].seats) {
-    return { planId: null, seatLimit: 0 };
+  const cycleAllowance = metadata?.reportAllowance === 'cycle';
+  if (!planId || !isSubscriptionPlanId(planId)) {
+    return { planId: null, seatLimit: 0, cycleAllowance: false };
   }
-  return { planId, seatLimit: pricingPlans[planId].seats };
+  const expectedSeats = cycleAllowance ? subscriptionPlans[planId].users - 1 : subscriptionPlans[planId].users;
+  if (seats !== expectedSeats) {
+    return { planId: null, seatLimit: 0, cycleAllowance: false };
+  }
+  return { planId, seatLimit: seats, cycleAllowance };
 };
 
 const subscriptionMonthlyReports = (metadata?: Record<string, string>) => {
-  const plan = metadata?.planId;
-  if (plan && isPricingPlanId(plan)) {
-    return pricingPlans[plan].monthlyReports;
-  }
   const legacyCredits = Number(metadata?.credits);
-  return Number.isInteger(legacyCredits) && legacyCredits > 0
+  const fallback = Number.isInteger(legacyCredits) && legacyCredits > 0
     ? legacyCredits
     : config.stripeSubscriptionCredits;
+  return getSubscriptionMonthlyReportAllowance(metadata?.planId ?? null, 0, fallback);
 };
-
-export const getPlanMonthlyReportAllowance = (planId: PricingPlanId) =>
-  pricingPlans[planId].monthlyReports;
 
 export const ensureSubscriptionSeatLimit = async (userId: string) => {
   const subscription = await findBillingSubscription(userId);
-  if (!subscription || subscription.status !== 'ACTIVE' || subscription.seatLimit > 0) {
+  if (subscription?.status !== 'ACTIVE' || subscription.cycleAllowance || subscription.seatLimit > 0) {
     return subscription;
   }
   const stripeSubscription = await stripeGet<StripeSubscription>(
@@ -231,12 +205,10 @@ export const ensureSubscriptionSeatLimit = async (userId: string) => {
 
 export const createSubscriptionCheckout = async (userId: string, planId?: string) => {
   const resolvedPlanId = planId ?? 'individual';
-  const selectedPlan = isPricingPlanId(resolvedPlanId)
-    ? { id: resolvedPlanId, ...pricingPlans[resolvedPlanId] }
-    : null;
-  if (!selectedPlan) {
+  if (!isSubscriptionPlanId(resolvedPlanId)) {
     throw new ValidationError({ message: 'Choose a valid subscription plan', code: 'VALIDATION_ERROR' });
   }
+  const selectedPlan = subscriptionPlans[resolvedPlanId];
 
   const billing = await getBillingStatus(userId);
   if (billing.subscription?.status === 'ACTIVE') {
@@ -252,38 +224,22 @@ export const createSubscriptionCheckout = async (userId: string, planId?: string
     cancel_url: config.stripeCancelUrl,
     'line_items[0][quantity]': '1',
     'subscription_data[metadata][userId]': userId,
-    'subscription_data[metadata][credits]': String(
-      selectedPlan?.monthlyReports ?? config.stripeSubscriptionCredits,
-    ),
+    'subscription_data[metadata][credits]': String(selectedPlan.monthlyReports),
+    'subscription_data[metadata][planId]': resolvedPlanId,
+    'subscription_data[metadata][seats]': String(selectedPlan.users - 1),
+    'subscription_data[metadata][reportAllowance]': 'cycle',
     'metadata[userId]': userId,
+    'metadata[planId]': resolvedPlanId,
+    'line_items[0][price_data][currency]': 'gbp',
+    'line_items[0][price_data][unit_amount]': String(selectedPlan.amount),
+    'line_items[0][price_data][recurring][interval]': 'month',
+    'line_items[0][price_data][product_data][name]': `RoomReview - ${selectedPlan.name}`,
   });
   if (earlyAccessCoupon) {
     form.set('payment_method_collection', 'always');
     form.set('subscription_data[metadata][earlyAccessDiscount]', 'true');
     form.set('metadata[earlyAccessDiscount]', 'true');
     form.set('discounts[0][coupon]', earlyAccessCoupon.id);
-  }
-  if (selectedPlan) {
-    form.set('subscription_data[metadata][planId]', selectedPlan.id);
-    form.set('subscription_data[metadata][seats]', String(selectedPlan.seats));
-    form.set('metadata[planId]', selectedPlan.id);
-    form.set('line_items[0][price_data][currency]', config.stripeCurrency);
-    form.set('line_items[0][price_data][unit_amount]', String(selectedPlan.amount));
-    form.set('line_items[0][price_data][recurring][interval]', 'month');
-    form.set(
-      'line_items[0][price_data][product_data][name]',
-      `RoomReview - ${selectedPlan.name} (${selectedPlan.monthlyReports} shared reports per month; ${selectedPlan.seats} invited team ${selectedPlan.seats === 1 ? 'member' : 'members'} plus account owner)`,
-    );
-  } else if (config.stripeSubscriptionPriceId) {
-    form.set('line_items[0][price]', config.stripeSubscriptionPriceId);
-  } else {
-    form.set('line_items[0][price_data][currency]', config.stripeCurrency);
-    form.set('line_items[0][price_data][unit_amount]', String(config.stripeSubscriptionAmount));
-    form.set('line_items[0][price_data][recurring][interval]', 'month');
-    form.set(
-      'line_items[0][price_data][product_data][name]',
-      `RoomReview - ${config.stripeSubscriptionCredits} reports per month`,
-    );
   }
   const session = await stripeRequest('checkout/sessions', form);
   return { checkoutUrl: session.url, subscription: null };
@@ -364,8 +320,9 @@ const processWebhookEvent = async (event: { id: string; type: string; data: { ob
     const invoice = event.data.object as unknown as StripeInvoice;
     const subscriptionId = invoice.subscription ?? invoice.parent?.subscription_details?.subscription;
     if (!subscriptionId) return { handled: false };
+    const isRenewal = invoice.billing_reason === 'subscription_cycle';
     let subscription = await findBillingSubscriptionByStripeId(subscriptionId);
-    const stripeSubscription = !subscription || !subscription.planId
+    const stripeSubscription = !subscription?.planId || subscription.cycleAllowance || isRenewal
       ? await stripeGet<StripeSubscription>(`subscriptions/${subscriptionId}`)
       : null;
     if (!subscription) {
@@ -386,7 +343,7 @@ const processWebhookEvent = async (event: { id: string; type: string; data: { ob
         currentPeriodEnd: toDate(stripeSubscription.current_period_end),
         cancelAtPeriodEnd: Boolean(stripeSubscription.cancel_at_period_end),
       });
-    } else if (stripeSubscription) {
+    } else if (stripeSubscription && !subscription.cycleAllowance && !subscription.planId) {
       const planData = subscriptionPlanMetadata(stripeSubscription.metadata);
       if (planData.seatLimit > 0) {
         await updateBillingSubscription(subscriptionId, {
@@ -396,18 +353,48 @@ const processWebhookEvent = async (event: { id: string; type: string; data: { ob
         subscription = await findBillingSubscriptionByStripeId(subscriptionId);
       }
     }
-    const granted = await grantSubscriptionCredits({
-      userId: subscription.userId,
-      eventId: event.id,
-      invoiceId: invoice.id,
-      credits: stripeSubscription
-        ? subscriptionMonthlyReports(stripeSubscription.metadata)
-        : getSubscriptionMonthlyReportAllowance(
-          subscription.planId,
-          subscription.seatLimit,
-          config.stripeSubscriptionCredits,
-        ),
-    });
+    let granted = false;
+    if (subscription.cycleAllowance || isRenewal) {
+      const period = getPaidInvoicePeriod(invoice);
+      if (period) {
+        if (stripeSubscription) {
+          await updateBillingSubscription(subscriptionId, {
+            status: mapSubscriptionStatus(stripeSubscription.status),
+            currentPeriodEnd: toDate(stripeSubscription.current_period_end),
+            cancelAtPeriodEnd: Boolean(stripeSubscription.cancel_at_period_end),
+          });
+        }
+        granted = await grantSubscriptionPeriod({
+          userId: subscription.userId,
+          subscriptionId,
+          invoiceId: invoice.id,
+          ...period,
+          allowance: getSubscriptionMonthlyReportAllowance(
+            subscription.planId,
+            subscription.seatLimit,
+            stripeSubscription
+              ? subscriptionMonthlyReports(stripeSubscription.metadata)
+              : config.stripeSubscriptionCredits,
+            true,
+          ),
+          isRenewal,
+        });
+      }
+    } else {
+      granted = await grantSubscriptionCredits({
+        userId: subscription.userId,
+        subscriptionId,
+        eventId: event.id,
+        invoiceId: invoice.id,
+        credits: stripeSubscription
+          ? subscriptionMonthlyReports(stripeSubscription.metadata)
+          : getSubscriptionMonthlyReportAllowance(
+            subscription.planId,
+            subscription.seatLimit,
+            config.stripeSubscriptionCredits,
+          ),
+      });
+    }
     const user = await findUserById(subscription.userId, {
       email: true,
       firstName: true,
@@ -436,6 +423,9 @@ const processWebhookEvent = async (event: { id: string; type: string; data: { ob
   if (event.type !== 'checkout.session.completed' && event.type !== 'checkout.session.async_payment_succeeded') return { handled: false };
   const session = event.data.object;
   if (session.mode === 'subscription' && session.subscription && session.metadata?.userId) {
+    if (await findBillingSubscriptionByStripeId(session.subscription)) {
+      return { handled: true };
+    }
     const stripeSubscription = await stripeGet<StripeSubscription>(`subscriptions/${session.subscription}`);
     if (session.metadata.earlyAccessDiscount === 'true') {
       await consumeEarlyAccessDiscount(session.metadata.userId);
@@ -444,10 +434,10 @@ const processWebhookEvent = async (event: { id: string; type: string; data: { ob
       userId: session.metadata.userId,
       stripeCustomerId: session.customer ?? null,
       stripeSubscriptionId: session.subscription,
-      status: 'ACTIVE',
+      status: mapSubscriptionStatus(stripeSubscription.status),
       ...subscriptionPlanMetadata(stripeSubscription.metadata),
-      currentPeriodEnd: null,
-      cancelAtPeriodEnd: false,
+      currentPeriodEnd: toDate(stripeSubscription.current_period_end),
+      cancelAtPeriodEnd: Boolean(stripeSubscription.cancel_at_period_end),
     });
     logger.info(logContext, 'Stripe subscription checkout completed', { eventId: event.id, sessionId: session.id, subscriptionId: session.subscription });
     return { handled: true };

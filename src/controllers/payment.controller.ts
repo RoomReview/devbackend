@@ -1,6 +1,13 @@
 import type { Request, Response } from 'express';
 import type { AuthenticatedRequest, ApiResponse } from '@/types';
 import * as paymentService from '@/services/payment.service';
+import { subscriptionPlans } from '@/config/subscription-plans';
+
+export const getSubscriptionPlans = (_req: Request, res: Response): void => {
+  const plans = Object.entries(subscriptionPlans).map(([id, plan]) => ({ id, ...plan }));
+  const response: ApiResponse<typeof plans> = { success: true, statusCode: 200, data: plans, message: 'Subscription plans fetched successfully' };
+  res.status(200).json(response);
+};
 
 export const createCheckout = async (req: AuthenticatedRequest, res: Response): Promise<void> => {
   const data = await paymentService.createCheckout(req.params.reportId as string, req.user!.userId);
