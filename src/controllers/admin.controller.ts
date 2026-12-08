@@ -1,8 +1,6 @@
 import type { Response } from 'express';
 import type { ApiResponse, AuthenticatedRequest } from '@/types';
 import {
-  findAdminCreditRecipient,
-  findAdminCreditRecipientById,
   getAdminAuditLogs,
   getAdminOverview,
   getAdminUsers,
@@ -14,7 +12,7 @@ import {
   findReviewsForAdmin,
   moderateReview as moderateReviewService,
 } from '@/services/review.service';
-import { getReviewNotificationRecipient } from '@/repositories/users.repository';
+import { findUserByEmail, findUserById, getReviewNotificationRecipient } from '@/repositories/users.repository';
 import { sendReviewModerationEmail } from '@/utils/email';
 import logger from '@/utils/logger';
 import { cancelSubscriptionAtPeriodEnd } from '@/services/payment.service';
@@ -59,7 +57,7 @@ export const grantReportCredits = async (
     });
   }
 
-  const recipient = await findAdminCreditRecipient(input.email);
+  const recipient = await findUserByEmail(input.email, { userId: true, email: true });
   if (!recipient) {
     throw new EntityNotFoundError({
       message: 'No user account was found for that email address.',
@@ -75,7 +73,7 @@ export const grantReportCredits = async (
   });
   const creditAccount = creditAccountUserId === recipient.userId
     ? recipient
-    : await findAdminCreditRecipientById(creditAccountUserId);
+    : await findUserById(creditAccountUserId, { email: true });
   const data = {
     email: recipient.email,
     creditAccountEmail: creditAccount?.email ?? recipient.email,

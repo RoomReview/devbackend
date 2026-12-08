@@ -271,6 +271,41 @@ export const findUserByFacebookId = async (facebookId: string) => {
   });
 };
 
+export const linkGoogleIdToUser = async (userId: string, email: string, googleId: string) => {
+  try {
+    return await prisma.user.update({
+      where: {
+        userId,
+        email,
+        isActive: true,
+        isEmailVerified: true,
+        OR: [{ googleId: null }, { googleId }],
+      },
+      data: { googleId },
+      select: {
+        userId: true,
+        email: true,
+        firstName: true,
+        lastName: true,
+        role: true,
+        isEmailVerified: true,
+        isActive: true,
+        googleId: true,
+        facebookId: true,
+      },
+    });
+  } catch (error) {
+    if (typeof error === 'object' && error !== null && 'code' in error
+      && (error.code === 'P2025' || error.code === 'P2002')) {
+      throw new ValidationError({
+        message: 'Unable to link this Google account. Please sign in with your existing account.',
+        code: 'VALIDATION_ERROR',
+      });
+    }
+    throw error;
+  }
+};
+
 export type SsoCreateInput = {
   email: string;
   firstName: string;

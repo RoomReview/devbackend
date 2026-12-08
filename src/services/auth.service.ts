@@ -466,6 +466,7 @@ export const loginOrRegisterSsoUser = async (profile: SsoProfile) => {
   if (!user) {
     const existingEmail = await findUserByEmail(email, {
       userId: true,
+      email: true,
       googleId: true,
       isActive: true,
     });
@@ -489,7 +490,7 @@ export const loginOrRegisterSsoUser = async (profile: SsoProfile) => {
         });
       }
 
-      user = await linkGoogleIdToUser(existingEmail.userId, id);
+      user = await linkGoogleIdToUser(existingEmail.userId, existingEmail.email, id);
     } else {
       user = await createSsoUser({
         email,
