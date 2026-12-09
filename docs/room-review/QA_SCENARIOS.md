@@ -1,6 +1,6 @@
 # RoomReview QA scenarios
 
-Use the running environment from the [QA setup runbook](QA_RUNBOOK.md). Follow each step and compare what you see with the expected result. Tick the step when it matches. If something unexpected happens, a screenshot is optional.
+Start after completing the reset and setup in the [QA setup runbook](QA_RUNBOOK.md). Use an unchecked copy for each run and work through the scenarios in order. Each checkbox tells you what to do or verify. If something unexpected happens, a screenshot is optional.
 
 ## 2. End-to-end scenarios
 
@@ -46,29 +46,66 @@ Use a private window or a separate browser profile when switching accounts. For 
 
 - [ ] Open [Pricing](http://localhost:3000/pricing) while signed out.
   **Expected:** All four cards match the table. The page says unused subscription reports expire at the end of the cycle and offers a one-off report for £4.50.
-- [ ] [Sign in](http://localhost:3000/login) with each account below, open [Pricing](http://localhost:3000/pricing) and buy the matching plan with `4242 4242 4242 4242`, expiry `12/34`, CVC `123`. After checkout, open [Account](http://localhost:3000/account).
-  **Expected:** Stripe charges the listed GBP amount. Account shows the plan as active, the full report allowance and the renewal date. Team management shows the seat cap from the table.
+#### Buy and verify each plan
 
-   | Plan | Email | Password |
-   | --- | --- | --- |
-   | Individual | `qa-individual-01@example.test` | `RoomReview-QA-Local-2026!` |
-   | Professional | `qa-professional-01@example.test` | `RoomReview-QA-Local-2026!` |
-   | Small Team | `qa-small-team-01@example.test` | `RoomReview-QA-Local-2026!` |
-   | Branch | `qa-branch-01@example.test` | `RoomReview-QA-Local-2026!` |
+Repeat the checklist for each row. Use a separate session or sign out before switching accounts.
 
-- [ ] [Sign in](http://localhost:3000/login) as `qa-professional-01@example.test` / `RoomReview-QA-Local-2026!`. In [Account](http://localhost:3000/account), invite `qa-member-01@example.test`. Open the invitation from `%TEMP%\roomreview-qa-mail-capture.ndjson` in a separate browser profile and sign in as `qa-member-01@example.test` / `RoomReview-QA-Local-2026!` if prompted. Return to the owner's [Account](http://localhost:3000/account).
-  **Expected:** The pending invitation occupies one seat. Accepting it turns that seat into an active membership, leaving one of the two team seats free.
-- [ ] [Sign in](http://localhost:3000/login) as `roomrevievsuperpuperadmin@roomreview.co.uk` / `RoomReview-QA-Local-2026!`. In [Admin](http://localhost:3000/admin), grant two bonus reports to `qa-professional-01@example.test`. Switch accounts via [Login](http://localhost:3000/login) to `qa-professional-01@example.test` / `RoomReview-QA-Local-2026!`, [generate one report](http://localhost:3000/report?postcode=NW1%206XE#form) and check [Account](http://localhost:3000/account). Apply the [renewal procedure](#renewal-procedure) to this Professional subscription, then reopen Account.
-  **Expected:** Before renewal, the balance consists of 24 subscription reports and two bonus reports. After renewal, it consists of 25 subscription reports and two bonus reports. The previously generated report still opens and downloads.
-- [ ] [Sign in](http://localhost:3000/login) as `qa-buyer-01@example.test` / `RoomReview-QA-Local-2026!`. Open [Pricing](http://localhost:3000/pricing), choose the [one-off report](http://localhost:3000/report?purchase=one-off#form) and select `NW1 6XE`. In Stripe, go back or try `4000 0000 0000 0002`. Resume with `4242 4242 4242 4242`, expiry `12/34`, CVC `123`. After the report is ready, refresh [Account](http://localhost:3000/account) and reopen it.
-  **Expected:** Stripe shows a one-time £4.50 charge. The PDF stays locked after cancellation or decline. After confirmed payment, the report is available to open and download from Account.
+| Plan | Email | Password |
+| --- | --- | --- |
+| Individual | `qa-individual-01@example.test` | `RoomReview-QA-Local-2026!` |
+| Professional | `qa-professional-01@example.test` | `RoomReview-QA-Local-2026!` |
+| Small Team | `qa-small-team-01@example.test` | `RoomReview-QA-Local-2026!` |
+| Branch | `qa-branch-01@example.test` | `RoomReview-QA-Local-2026!` |
+
+- [ ] [Sign in](http://localhost:3000/login) with the row's email and password.
+- [ ] On [Pricing](http://localhost:3000/pricing), start checkout for the matching plan. **Expected:** Stripe shows the monthly GBP price in the plan table.
+- [ ] Pay with `4242 4242 4242 4242`, expiry `12/34`, CVC `123`. **Expected:** Stripe takes you back to RoomReview.
+- [ ] Open [Account](http://localhost:3000/account). **Expected:** The plan is active with its full allowance and a renewal date.
+- [ ] Tick **Agency and Agent team** below the subscription section. **Expected:** **Seats used** shows `0` out of the number in the last column of the plan table.
+
+#### Invite and accept a team member
+
+Requires the Professional purchase above. Keep the owner's session open while the member signs in through a separate browser profile.
+
+- [ ] [Sign in](http://localhost:3000/login) as `qa-professional-01@example.test` / `RoomReview-QA-Local-2026!`.
+- [ ] In [Account](http://localhost:3000/account), tick **Agency and Agent team**, enter `qa-member-01@example.test` in **Person's email address** and click **Send invite**. **Expected:** The member appears under pending invitations and **Seats used** changes to `1 / 2`.
+- [ ] Run the PowerShell block below. It prints a **sign-in link** for the invitation you just sent. If you changed the run number during setup, update the email in the first line.
+
+  ```powershell
+  $memberEmail = 'qa-member-01@example.test'
+  $mailLog = Join-Path $env:TEMP 'roomreview-qa-mail-capture.ndjson'
+  $message = Get-Content -LiteralPath $mailLog |
+    Where-Object { $_.Contains($memberEmail) -and $_.Contains('/team-invite?token=') } |
+    Select-Object -Last 1
+  $invite = [regex]::Match([string]$message, 'http://localhost:3000/team-invite\?token=([A-Za-z0-9_-]+)')
+  if (!$invite.Success) { Write-Error 'Send the invitation first, then try again.' }
+  else { "http://localhost:3000/login?teamInviteToken=$($invite.Groups[1].Value)" }
+  ```
+
+- [ ] Open the printed URL in the member's separate profile. Sign in as `qa-member-01@example.test` / `RoomReview-QA-Local-2026!` using the existing account. **Expected:** RoomReview resumes and accepts the invite automatically.
+- [ ] Refresh the owner's [Account](http://localhost:3000/account) and tick **Agency and Agent team** again. **Expected:** The member appears under **Team members**, the invitation is gone from the pending list and **Seats used** stays `1 / 2`.
+
+#### Verify bonus credits and renewal
+- [ ] [Sign in](http://localhost:3000/login) as `roomrevievsuperpuperadmin@roomreview.co.uk` / `RoomReview-QA-Local-2026!`. In [Admin](http://localhost:3000/admin), grant two bonus reports to `qa-professional-01@example.test`.
+- [ ] Switch accounts via [Login](http://localhost:3000/login) to `qa-professional-01@example.test` / `RoomReview-QA-Local-2026!` and [generate one report](http://localhost:3000/report?postcode=NW1%206XE#form). In [Account](http://localhost:3000/account), expect 24 subscription reports remaining and two bonus reports.
+- [ ] Apply the [renewal procedure](#renewal-procedure) to this Professional subscription, then reopen [Account](http://localhost:3000/account). **Expected:** The subscription allowance resets to 25 and both bonuses remain.
+- [ ] Reopen the previously generated report from [Account](http://localhost:3000/account) and download it. **Expected:** The report opens and downloads after renewal.
+
+#### Buy a one-off report
+
+- [ ] [Sign in](http://localhost:3000/login) as `qa-buyer-01@example.test` / `RoomReview-QA-Local-2026!`. Open the [one-off report form](http://localhost:3000/report?purchase=one-off#form), select `NW1 6XE` and start checkout. **Expected:** Stripe shows a one-time £4.50 charge.
+- [ ] Go back from Stripe before payment. **Expected:** The PDF stays locked and the order can be resumed.
+- [ ] Resume payment and try `4000 0000 0000 0002`, expiry `12/34`, CVC `123`. **Expected:** Stripe declines the payment and the PDF remains locked.
+- [ ] Resume payment and pay with `4242 4242 4242 4242`, expiry `12/34`, CVC `123`. **Expected:** After confirmation, the report becomes ready.
+- [ ] Refresh [Account](http://localhost:3000/account) and open the paid `NW1 6XE` report. **Expected:** It opens and downloads. Use this report again in scenario 08.
 
 ### 02 · First-payment promo code
 
 - [ ] [Sign in](http://localhost:3000/login) as `qa-promo-01@example.test` / `RoomReview-QA-Local-2026!`. Open [Pricing](http://localhost:3000/pricing) and start **Individual Agent** checkout with the code field empty. Go back before paying.
   **Expected:** Stripe shows £35.
-- [ ] On [Pricing](http://localhost:3000/pricing), try an invalid code, then enter `ROOMREVIEW-QA50` and pay with `4242 4242 4242 4242`, expiry `12/34`, CVC `123`.
-  **Expected:** The invalid code shows an error. The valid code reduces the first charge to £17.50.
+- [ ] On [Pricing](http://localhost:3000/pricing), enter `INVALID-QA` and try Individual Agent checkout. **Expected:** RoomReview rejects the code and stays on Pricing.
+- [ ] Replace it with `ROOMREVIEW-QA50` and start Individual Agent checkout. **Expected:** Stripe shows £17.50.
+- [ ] Pay with `4242 4242 4242 4242`, expiry `12/34`, CVC `123`. **Expected:** The first invoice is paid at £17.50.
 - [ ] In a separate session, [sign in](http://localhost:3000/login) as `qa-buyer-01@example.test` / `RoomReview-QA-Local-2026!`. Open [Pricing](http://localhost:3000/pricing) and start Individual Agent checkout. Go back before paying.
   **Expected:** The code is unavailable and Stripe shows £35.
 - [ ] Apply the renewal procedure to the discounted Individual Agent subscription and open its second paid invoice.
@@ -101,8 +138,8 @@ Open the original subscription in Stripe Sandbox and select **Run simulation** i
 
 ### 06 · Postcode pages
 
-- [ ] Click **Generate a Report** on both [NW1 6XE](http://localhost:3000/postcode/nw1-6xe) and [NW1 2DB](http://localhost:3000/postcode/nw1-2db).
-  **Expected:** Both pages have the button. Each opens the report form with its own postcode prefilled.
+- [ ] On [NW1 6XE](http://localhost:3000/postcode/nw1-6xe), click **Generate a Report**. **Expected:** The report form opens with `NW1 6XE` prefilled.
+- [ ] On [NW1 2DB](http://localhost:3000/postcode/nw1-2db), click **Generate a Report**. **Expected:** The report form opens with `NW1 2DB` prefilled.
 
 ### 07 · Homepage search
 
@@ -115,8 +152,11 @@ Open the original subscription in Stripe Sandbox and select **Run simulation** i
 
 ### 08 · Generated report content
 
-- [ ] [Sign in](http://localhost:3000/login) as `qa-buyer-01@example.test` / `RoomReview-QA-Local-2026!`. Open the finished `NW1 6XE` report from [Account](http://localhost:3000/account) and inspect the web report and downloaded PDF. Repeat for buyer and investor views where both are available.
-  **Expected:** Both outputs omit Political Landscape and include a RoomReview Score note covering safety, affordability, amenities, health and education. When both location scores are available, the note explains the 55% borough and 45% postcode blend.
+Requires the ready `NW1 6XE` one-off report from scenario 01.
+
+- [ ] [Sign in](http://localhost:3000/login) as `qa-buyer-01@example.test` / `RoomReview-QA-Local-2026!` and open the saved `NW1 6XE` report from [Account](http://localhost:3000/account). **Expected:** The web report omits Political Landscape and explains the RoomReview Score, including the 55% borough and 45% postcode blend when both scores are available.
+- [ ] Download the PDF from the same report. **Expected:** It includes the Score note and omits Political Landscape.
+- [ ] If both buyer and investor views are available, open the other view and download its PDF. **Expected:** The web view and PDF both include the Score note and omit Political Landscape.
 
 ## 3. If a check is unexpected or blocked
 
