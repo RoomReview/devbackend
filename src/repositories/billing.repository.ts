@@ -462,12 +462,16 @@ export const getBillingStatus = async (userId: string) => {
     earlyAccessDiscountEligible: boolean;
     cycleReportsRemaining: number | null;
     cycleEndsAt: Date | null;
+    canManageTeam: boolean;
   }>>`
     SELECT requester.email, requester.trial_started_at AS "trialStartedAt",
       requester.trial_ends_at AS "trialEndsAt",
       user_credits.credits_balance AS "creditsBalance",
       requester.early_access_discount_eligible AS "earlyAccessDiscountEligible",
-      cycle.remaining AS "cycleReportsRemaining", cycle.period_end AS "cycleEndsAt"
+      cycle.remaining AS "cycleReportsRemaining", cycle.period_end AS "cycleEndsAt",
+      (requester.role IN ('AGENCY', 'AGENT') AND EXISTS (
+        SELECT 1 FROM agencies WHERE owner_user_id = requester.user_id
+      )) AS "canManageTeam"
     FROM users AS requester
     LEFT JOIN user_credits ON user_credits.user_id = ${accountUserId}::uuid
     LEFT JOIN LATERAL (
@@ -482,7 +486,7 @@ export const getBillingStatus = async (userId: string) => {
     ) AS cycle ON true
     WHERE requester.user_id = ${userId}::uuid LIMIT 1
   `;
-  const { email, ...trial } = users[0] ?? {
+  const { email, canManageTeam, ...trial } = users[0] ?? {
     email: '',
     trialStartedAt: null,
     trialEndsAt: null,
@@ -490,6 +494,7 @@ export const getBillingStatus = async (userId: string) => {
     earlyAccessDiscountEligible: false,
     cycleReportsRemaining: null,
     cycleEndsAt: null,
+    canManageTeam: false,
   };
   const trialActive = Boolean(trial.trialEndsAt && trial.trialEndsAt > new Date());
   const monthlyReportAllowance = subscription?.status === 'ACTIVE'
@@ -503,6 +508,7 @@ export const getBillingStatus = async (userId: string) => {
   return {
     trial,
     trialActive,
+    canManageTeam,
     creditsBalance: (trial.creditsBalance ?? 0) + (trial.cycleReportsRemaining ?? 0),
     cycleReportsRemaining: trial.cycleReportsRemaining,
     cycleEndsAt: trial.cycleEndsAt,
