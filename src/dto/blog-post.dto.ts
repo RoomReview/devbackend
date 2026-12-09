@@ -16,6 +16,9 @@ export const CreateBlogPostDto = object({
   featuredImage: featuredImagePath,
 }).strict();
 
+export const WordPressBlogPostIdParamsDto = object({ id: string().regex(/^[1-9][0-9]{0,15}$/) }).strict();
+export const UpdateWordPressBlogPostDto = CreateBlogPostDto.pick({ title: true, excerpt: true, content: true });
+
 export const UploadBlogFeaturedImageDto = object({
   contentType: enum_(['image/jpeg', 'image/png', 'image/webp']),
   imageBase64: string().min(1).max(7_500_000),

@@ -1,6 +1,6 @@
 import { createHmac, timingSafeEqual } from 'node:crypto';
 import config from '@config/index';
-import { findReportOrderForReport, findReportOrderBySession, createReportOrder, setStripeSession, markOrderPaid, markOrderFailed, markOrderCancelled, listReportOrders, claimWebhookEvent, completeWebhookEvent, failWebhookEvent } from '@/repositories/report-order.repository';
+import { findReportOrderForReport, findReportOrderBySession, createReportOrder, findOrCreatePostcodeReportOrder, setStripeSession, markOrderPaid, markOrderFailed, markOrderCancelled, listReportOrders, claimWebhookEvent, completeWebhookEvent, failWebhookEvent } from '@/repositories/report-order.repository';
 import { findScoreReportOwner } from '@/repositories/score-report.repository';
 import {
   findBillingSubscription,
@@ -13,7 +13,7 @@ import {
   saveBillingSubscription,
   updateBillingSubscription,
 } from '@/repositories/billing.repository';
-import { enqueueScoreReportGeneration } from '@/services/score-report.service';
+import { enqueueScoreReportGeneration, getScoreReportById } from '@/services/score-report.service';
 import { getPaidInvoicePeriod, type StripeInvoice } from '@/services/subscription-invoice';
 import { EntityNotFoundError, InternalServerError, UnauthorizedError, ValidationError } from '@/utils/custom-error';
 import logger, { LogContext } from '@/utils/logger';
@@ -35,6 +35,8 @@ type StripeCheckoutSession = {
   subscription?: string | null;
   payment_intent?: string | null;
   payment_status?: string;
+  amount_total?: number | null;
+  currency?: string | null;
   status?: string;
   metadata?: Record<string, string>;
 };
@@ -61,7 +63,11 @@ const mapSubscriptionStatus = (status: string) => {
   return 'INCOMPLETE' as const;
 };
 
-const stripeRequest = async <T = StripeCheckoutSession>(path: string, body: URLSearchParams): Promise<T> => {
+const stripeRequest = async <T = StripeCheckoutSession>(
+  path: string,
+  body: URLSearchParams,
+  idempotencyKey?: string,
+): Promise<T> => {
   if (!config.stripeSecretKey) {
     throw new InternalServerError({ message: 'Stripe is not configured', code: 'INTERNAL_SERVER_ERROR' });
   }
@@ -70,6 +76,7 @@ const stripeRequest = async <T = StripeCheckoutSession>(path: string, body: URLS
     headers: {
       Authorization: `Bearer ${config.stripeSecretKey}`,
       'Content-Type': 'application/x-www-form-urlencoded',
+      ...(idempotencyKey ? { 'Idempotency-Key': idempotencyKey } : {}),
     },
     body,
   });
@@ -136,8 +143,27 @@ export const createCheckout = async (scoreReportId: string, userId: string) => {
   const existing = await findReportOrderForReport(scoreReportId, userId);
   if (existing?.status === 'PAID') return { order: existing, checkoutUrl: null };
 
-  const order = existing ?? await createReportOrder(userId, scoreReportId, config.stripeReportAmount, config.stripeCurrency);
+  const report = await getScoreReportById(scoreReportId);
+  const oneOff = (report.reportData as Record<string, unknown> | null)?.purchaseRequired === true;
+  const amount = oneOff ? 450 : config.stripeReportAmount;
+  const currency = oneOff ? 'gbp' : config.stripeCurrency;
+  let expiredOrderId: string | null = null;
+  if (oneOff && existing?.status === 'PENDING' && existing.stripeSessionId) {
+    const session = await stripeGet<StripeCheckoutSession>(`checkout/sessions/${encodeURIComponent(existing.stripeSessionId)}`);
+    if (session.status !== 'expired') {
+      return { order: existing, checkoutUrl: session.status === 'open' ? session.url : null };
+    }
+    expiredOrderId = existing.orderId;
+  }
+  const order = oneOff
+    ? await findOrCreatePostcodeReportOrder(userId, scoreReportId, amount, currency, expiredOrderId)
+    : existing ?? await createReportOrder(userId, scoreReportId, amount, currency);
   if (!order) throw new InternalServerError({ message: 'Unable to create report order', code: 'INTERNAL_SERVER_ERROR' });
+  if (order.status === 'PAID') return { order, checkoutUrl: null };
+  if (oneOff && order.stripeSessionId) {
+    const session = await stripeGet<StripeCheckoutSession>(`checkout/sessions/${encodeURIComponent(order.stripeSessionId)}`);
+    return { order, checkoutUrl: session.status === 'open' ? session.url : null };
+  }
 
   const form = new URLSearchParams({
     mode: 'payment',
@@ -149,15 +175,20 @@ export const createCheckout = async (scoreReportId: string, userId: string) => {
     'metadata[reportId]': scoreReportId,
     'metadata[userId]': userId,
   });
-  if (config.stripeReportPriceId) {
+  if (!oneOff && config.stripeReportPriceId) {
     form.set('line_items[0][price]', config.stripeReportPriceId);
   } else {
-    form.set('line_items[0][price_data][currency]', config.stripeCurrency);
-    form.set('line_items[0][price_data][unit_amount]', String(config.stripeReportAmount));
-    form.set('line_items[0][price_data][product_data][name]', 'RoomReview property report');
+    form.set('line_items[0][price_data][currency]', currency);
+    form.set('line_items[0][price_data][unit_amount]', String(amount));
+    form.set('line_items[0][price_data][product_data][name]', oneOff ? 'RoomReview postcode report' : 'RoomReview property report');
   }
 
-  const session = await stripeRequest('checkout/sessions', form);
+  if (oneOff) {
+    form.set('metadata[purchaseType]', 'postcode-report');
+    form.set('adaptive_pricing[enabled]', 'false');
+    form.set('payment_method_types[0]', 'card');
+  }
+  const session = await stripeRequest('checkout/sessions', form, oneOff ? `postcode-report-${order.orderId}` : undefined);
   await setStripeSession(order.orderId, session.id);
   return { order: { ...order, stripeSessionId: session.id }, checkoutUrl: session.url };
 };
@@ -203,7 +234,7 @@ export const ensureSubscriptionSeatLimit = async (userId: string) => {
   return findBillingSubscriptionByStripeId(subscription.stripeSubscriptionId);
 };
 
-export const createSubscriptionCheckout = async (userId: string, planId?: string) => {
+export const createSubscriptionCheckout = async (userId: string, planId?: string, promoCode?: string) => {
   const resolvedPlanId = planId ?? 'individual';
   if (!isSubscriptionPlanId(resolvedPlanId)) {
     throw new ValidationError({ message: 'Choose a valid subscription plan', code: 'VALIDATION_ERROR' });
@@ -214,7 +245,12 @@ export const createSubscriptionCheckout = async (userId: string, planId?: string
   if (billing.subscription?.status === 'ACTIVE') {
     return { checkoutUrl: null, subscription: billing.subscription };
   }
-  const earlyAccessCoupon = billing.earlyAccessDiscountEligible
+  const enteredCode = promoCode?.trim();
+  if (enteredCode && (!billing.earlyAccessDiscountEligible || !config.stripeFirstMonthPromoCode
+    || enteredCode.toUpperCase() !== config.stripeFirstMonthPromoCode.toUpperCase())) {
+    throw new ValidationError({ message: 'This promotion code is invalid or unavailable for your account', code: 'VALIDATION_ERROR' });
+  }
+  const earlyAccessCoupon = enteredCode
     ? await getOrCreateEarlyAccessCoupon(userId)
     : null;
 
@@ -442,9 +478,12 @@ const processWebhookEvent = async (event: { id: string; type: string; data: { ob
     logger.info(logContext, 'Stripe subscription checkout completed', { eventId: event.id, sessionId: session.id, subscriptionId: session.subscription });
     return { handled: true };
   }
-  if (event.type === 'checkout.session.completed' && session.payment_status && session.payment_status !== 'paid') {
+  if (session.payment_status !== 'paid') {
     logger.info(logContext, 'Stripe checkout completed before payment settlement', { eventId: event.id, sessionId: session.id, paymentStatus: session.payment_status });
     return { handled: false };
+  }
+  if (session.metadata?.purchaseType === 'postcode-report' && (session.amount_total !== 450 || session.currency !== 'gbp')) {
+    throw new ValidationError({ message: 'Payment does not match the postcode report price', code: 'VALIDATION_ERROR' });
   }
   const order = await markOrderPaid(session.id, session.payment_intent ?? null);
   if (order) await enqueueScoreReportGeneration(order.scoreReportId);
@@ -459,9 +498,16 @@ export const confirmCheckout = async (sessionId: string, userId: string) => {
   if (!order && sessionUserId !== userId) {
     throw new UnauthorizedError({ message: 'You do not have access to this checkout session' });
   }
+  const isSubscription = session.mode === 'subscription';
+  const subscription = isSubscription && session.subscription
+    ? await findBillingSubscriptionByStripeId(session.subscription)
+    : null;
+  const subscriptionPaid = session.payment_status === 'paid' && subscription?.userId === userId
+    && subscription.status === 'ACTIVE';
   return {
     sessionId: session.id,
-    status: order?.status ?? (session.payment_status === 'paid' ? 'PENDING' : 'FAILED'),
+    mode: isSubscription ? 'subscription' : 'payment',
+    status: order?.status ?? (subscriptionPaid ? 'PAID' : session.status === 'expired' ? 'CANCELLED' : 'PENDING'),
     paymentStatus: session.payment_status ?? null,
     orderId: order?.orderId ?? null,
     scoreReportId: order?.scoreReportId ?? null,
@@ -481,6 +527,10 @@ export const assertPaidReportAccess = async (scoreReportId: string, userId: stri
   await assertReportOwner(scoreReportId, userId);
   const order = await findReportOrderForReport(scoreReportId, userId);
   if (order?.status === 'PAID') return order;
+  const report = await getScoreReportById(scoreReportId);
+  if ((report.reportData as Record<string, unknown> | null)?.purchaseRequired === true) {
+    throw new UnauthorizedError({ message: 'Payment is required to access this report' });
+  }
   if (await hasReportCreditConsumption(scoreReportId)) {
     return { status: 'PAID' as const, scoreReportId, userId };
   }

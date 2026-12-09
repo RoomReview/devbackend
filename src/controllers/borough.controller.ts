@@ -1,6 +1,7 @@
 import type { Request, Response } from 'express';
 import type { ApiResponse } from '@/types';
 import * as boroughService from '@/services/borough.service';
+import { generateBoroughReportPdf } from '@/services/score-report.service';
 import type { CreateBoroughDto, UpdateBoroughDto } from '@/dto/borough.dto';
 
 export const getAllBoroughs = async (
@@ -52,6 +53,11 @@ export const getBoroughBySlug = async (
     message: 'Borough fetched successfully by slug',
   };
   res.status(200).json(response);
+};
+
+export const downloadBoroughReport = async (req: Request, res: Response): Promise<void> => {
+  const pdf = await generateBoroughReportPdf(String(req.params.id));
+  res.type('application/pdf').attachment('roomreview-borough-report.pdf').send(pdf);
 };
 
 export const createBorough = async (

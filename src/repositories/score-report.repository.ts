@@ -83,6 +83,11 @@ export const claimNextScoreReportJob = async () => {
       SELECT score_report_id
       FROM score_reports
       WHERE status = 'WAITING'
+        AND ("reportData"->'purchaseRequired' IS DISTINCT FROM 'true'::jsonb OR EXISTS (
+          SELECT 1 FROM report_orders
+          WHERE report_orders.score_report_id = score_reports.score_report_id
+            AND report_orders.user_id = score_reports.user_id AND report_orders.status = 'PAID'
+        ))
       ORDER BY created_at ASC
       FOR UPDATE SKIP LOCKED
       LIMIT 1

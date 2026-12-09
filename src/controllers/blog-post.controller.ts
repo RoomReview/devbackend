@@ -1,7 +1,8 @@
 import type { Request, Response } from 'express';
 import type { ApiResponse } from '@/types';
 import { blogPostRepository } from '@/repositories/blog-post.repository';
-import { EntityNotFoundError } from '@/utils/custom-error';
+import config from '@/config';
+import { CustomError, EntityNotFoundError } from '@/utils/custom-error';
 import logger from '@/utils/logger';
 import {
   getBlogFeaturedImage,
@@ -37,6 +38,13 @@ interface WordPressEmbeddedPost extends WordPressPost {
     'wp:featuredmedia'?: Array<{ source_url?: string }>;
     'wp:term'?: WordPressTerm[][];
   };
+}
+
+interface WordPressEditablePost extends WordPressEmbeddedPost {
+  status: string;
+  title: { rendered: string; raw: string };
+  excerpt: { rendered: string; raw: string };
+  content: { rendered: string; raw: string };
 }
 
 interface BlogPost {
@@ -208,14 +216,13 @@ const getCachedWordPressPosts = async (page: number, perPage: number) => {
 
   const request = fetchWordPressPosts(page, perPage)
     .then((value) => {
-      blogPostsCache.set(key, {
-        value,
-        expiresAt: Date.now() + BLOG_CACHE_TTL_MS,
-      });
+      if (blogPostsRequests.get(key) === request) {
+        blogPostsCache.set(key, { value, expiresAt: Date.now() + BLOG_CACHE_TTL_MS });
+      }
       return value;
     })
     .finally(() => {
-      blogPostsRequests.delete(key);
+      if (blogPostsRequests.get(key) === request) blogPostsRequests.delete(key);
     });
   blogPostsRequests.set(key, request);
   return request;
@@ -373,6 +380,64 @@ export const getBlogPostById = async (
     const statusCode =
       error instanceof WordPressApiError ? error.statusCode : 502;
     res.status(statusCode).json({ success: false, statusCode, error: message });
+  }
+};
+
+const readEditableWordPressPost = async (id: string) => {
+  const { wordpressUsername, wordpressApplicationPassword } = config;
+  if (!wordpressUsername || !wordpressApplicationPassword) {
+    throw new CustomError({ statusCode: 503, message: 'WordPress editing is unavailable until it is configured' });
+  }
+  const url = new URL(WORDPRESS_API + '/posts/' + id);
+  url.searchParams.set('context', 'edit');
+  url.searchParams.set('_embed', '1');
+  const credentials = Buffer.from(wordpressUsername + ':' + wordpressApplicationPassword).toString('base64');
+  const headers = { Authorization: 'Basic ' + credentials };
+  const { data } = await fetchWordPressJson<WordPressEditablePost>(url, { headers, redirect: 'error' });
+  if (data.status !== 'publish') {
+    throw new EntityNotFoundError({ message: 'Published article not found', code: 'ENTITY_NOT_FOUND' });
+  }
+  return { data, url, headers };
+};
+
+const handleWordPressEditError = (error: unknown, res: Response) => {
+  if (error instanceof CustomError) throw error;
+  const status = error instanceof WordPressApiError && error.statusCode === 404 ? 404 : 502;
+  res.status(status).json({
+    success: false,
+    statusCode: status,
+    error: status === 404 ? 'Published article not found' : 'WordPress could not complete this request',
+  });
+};
+
+export const getWordPressBlogPostForEditing = async (req: Request, res: Response) => {
+  try {
+    const { data } = await readEditableWordPressPost(String(req.params.id));
+    res.status(200).json({
+      success: true,
+      statusCode: 200,
+      data: { ...mapWordPressPost(data), title: data.title.raw, excerpt: data.excerpt.raw, content: data.content.raw },
+    });
+  } catch (error) {
+    handleWordPressEditError(error, res);
+  }
+};
+
+export const updateWordPressBlogPost = async (req: Request, res: Response) => {
+  try {
+    const { url, headers } = await readEditableWordPressPost(String(req.params.id));
+    const { title, excerpt, content } = req.body;
+    const { data } = await fetchWordPressJson<WordPressEditablePost>(url, {
+      method: 'POST',
+      headers: { ...headers, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title, excerpt, content }),
+      redirect: 'error',
+    });
+    blogPostsCache.clear();
+    blogPostsRequests.clear();
+    res.status(200).json({ success: true, statusCode: 200, data: mapWordPressPost(data) });
+  } catch (error) {
+    handleWordPressEditError(error, res);
   }
 };
 

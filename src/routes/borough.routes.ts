@@ -9,6 +9,7 @@ import { auditAdminAction } from '@/middleware/admin-audit.middleware';
 const router = Router();
 
 router.get('/', validateRequest({ query: PaginationQueryDto }), boroughController.getAllBoroughs);
+router.get('/:id/report', boroughController.downloadBoroughReport);
 router.get('/:id', boroughController.getBoroughById);
 router.get('/slug/:slug', boroughController.getBoroughBySlug);
 router.post(

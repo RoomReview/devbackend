@@ -16,15 +16,17 @@ export interface ReportOrderRow {
   createdAt: Date;
 }
 
-export const findReportOrder = async (orderId: string, userId?: string) => {
+type OrderDatabase = Pick<typeof prisma, '$queryRaw' | '$executeRaw'>;
+
+export const findReportOrder = async (orderId: string, userId?: string, db: OrderDatabase = prisma) => {
   const rows = userId
-    ? await prisma.$queryRaw<ReportOrderRow[]>`
+    ? await db.$queryRaw<ReportOrderRow[]>`
       SELECT order_id AS "orderId", user_id AS "userId", score_report_id AS "scoreReportId",
         stripe_session_id AS "stripeSessionId", stripe_payment_intent AS "stripePaymentIntent",
         amount, currency, status, paid_at AS "paidAt", created_at AS "createdAt"
       FROM report_orders WHERE order_id = ${orderId}::uuid AND user_id = ${userId}::uuid LIMIT 1
     `
-    : await prisma.$queryRaw<ReportOrderRow[]>`
+    : await db.$queryRaw<ReportOrderRow[]>`
       SELECT order_id AS "orderId", user_id AS "userId", score_report_id AS "scoreReportId",
         stripe_session_id AS "stripeSessionId", stripe_payment_intent AS "stripePaymentIntent",
         amount, currency, status, paid_at AS "paidAt", created_at AS "createdAt"
@@ -33,8 +35,8 @@ export const findReportOrder = async (orderId: string, userId?: string) => {
   return rows[0] ?? null;
 };
 
-export const findReportOrderForReport = async (scoreReportId: string, userId: string) => {
-  const rows = await prisma.$queryRaw<ReportOrderRow[]>`
+export const findReportOrderForReport = async (scoreReportId: string, userId: string, db: OrderDatabase = prisma) => {
+  const rows = await db.$queryRaw<ReportOrderRow[]>`
     SELECT order_id AS "orderId", user_id AS "userId", score_report_id AS "scoreReportId",
       stripe_session_id AS "stripeSessionId", stripe_payment_intent AS "stripePaymentIntent",
       amount, currency, status, paid_at AS "paidAt", created_at AS "createdAt"
@@ -57,14 +59,29 @@ export const findReportOrderBySession = async (sessionId: string, userId: string
   return rows[0] ?? null;
 };
 
-export const createReportOrder = async (userId: string, scoreReportId: string, amount: number, currency: string) => {
+export const createReportOrder = async (userId: string, scoreReportId: string, amount: number, currency: string, db: OrderDatabase = prisma) => {
   const orderId = randomUUID();
-  await prisma.$executeRaw`
+  await db.$executeRaw`
     INSERT INTO report_orders (order_id, user_id, score_report_id, amount, currency)
     VALUES (${orderId}::uuid, ${userId}::uuid, ${scoreReportId}, ${amount}, ${currency})
   `;
-  return findReportOrder(orderId, userId);
+  return findReportOrder(orderId, userId, db);
 };
+
+export const findOrCreatePostcodeReportOrder = (
+  userId: string,
+  scoreReportId: string,
+  amount: number,
+  currency: string,
+  expiredOrderId: string | null,
+) => prisma.$transaction(async (tx) => {
+  await tx.$queryRaw`SELECT score_report_id FROM score_reports WHERE score_report_id = ${scoreReportId} FOR UPDATE`;
+  const existing = await findReportOrderForReport(scoreReportId, userId, tx);
+  if (existing?.status === 'PAID' || (existing?.status === 'PENDING' && existing.orderId !== expiredOrderId)) {
+    return existing;
+  }
+  return createReportOrder(userId, scoreReportId, amount, currency, tx);
+});
 
 export const setStripeSession = async (orderId: string, sessionId: string) => {
   await prisma.$executeRaw`UPDATE report_orders SET stripe_session_id = ${sessionId}, updated_at = CURRENT_TIMESTAMP WHERE order_id = ${orderId}::uuid`;

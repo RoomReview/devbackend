@@ -7,6 +7,8 @@ import {
   BlogPostIdParamsDto,
   CreateBlogPostDto,
   UploadBlogFeaturedImageDto,
+  UpdateWordPressBlogPostDto,
+  WordPressBlogPostIdParamsDto,
 } from '@/dto/blog-post.dto';
 
 const router = Router();
@@ -24,6 +26,21 @@ router.get(
   blogPostController.getDraftBlogPostPreview,
 );
 router.get('/slug/:slug', blogPostController.getBlogPostBySlug);
+router.get(
+  '/wordpress/:id/edit',
+  authenticate,
+  authorize('manage:blog'),
+  validateRequest({ params: WordPressBlogPostIdParamsDto }),
+  blogPostController.getWordPressBlogPostForEditing,
+);
+router.put(
+  '/wordpress/:id/edit',
+  authenticate,
+  authorize('manage:blog'),
+  auditAdminAction,
+  validateRequest({ params: WordPressBlogPostIdParamsDto, body: UpdateWordPressBlogPostDto }),
+  blogPostController.updateWordPressBlogPost,
+);
 router.get('/:id', blogPostController.getBlogPostById);
 router.post(
   '/featured-images',

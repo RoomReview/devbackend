@@ -204,6 +204,10 @@ const formatPdfLabel = (label: string) => label
   .replace(/[_-]+/g, ' ')
   .replace(/^\w/, (first) => first.toUpperCase());
 
+const isPoliticalReportField = (key: string) =>
+  /^(politic|politics|political|political landscape|political context|voting|voting data|governance|policy and governance context)$/i
+    .test(formatPdfLabel(key));
+
 const appendPdfValue = (lines: PdfTextLine[], label: string, value: unknown) => {
   if (value === null || value === undefined) return;
   if (Array.isArray(value)) {
@@ -212,6 +216,7 @@ const appendPdfValue = (lines: PdfTextLine[], label: string, value: unknown) => 
   }
   if (typeof value === 'object') {
     for (const [key, nestedValue] of Object.entries(value as Record<string, unknown>)) {
+      if (isPoliticalReportField(key)) continue;
       appendPdfValue(lines, `${label} - ${formatPdfLabel(key)}`, nestedValue);
     }
     return;
@@ -253,6 +258,7 @@ const buildPdfBuffer = (
   lines.push({ text: `Overall score: ${report.overallScore ?? reportScores.overallScore ?? 'N/A'}`, kind: 'body' });
   lines.push({ text: `Borough score: ${report.boroughScore ?? reportScores.boroughScore ?? 'N/A'}`, kind: 'body' });
   lines.push({ text: `Postcode score: ${report.postcodeScore ?? reportScores.postcodeScore ?? 'N/A'}`, kind: 'body' });
+  lines.push({ text: 'Available safety, affordability, amenities, health and education measures are weighted. When both location scores are available, the total combines 55% borough and 45% postcode.', kind: 'muted' });
 
   const scoreBreakdown = report.scoreBreakdown ?? reportData.scoreBreakdown;
   if (scoreBreakdown && typeof scoreBreakdown === 'object') {
@@ -265,8 +271,9 @@ const buildPdfBuffer = (
     lines.push({ text: reportData.summary, kind: 'body' });
   }
 
-  const omittedReportDataKeys = new Set(['borough', 'postcode', 'scores', 'scoreBreakdown', 'summary', 'createdAt']);
-  const additionalData = Object.fromEntries(Object.entries(reportData).filter(([key]) => !omittedReportDataKeys.has(key)));
+  const omittedReportDataKeys = new Set(['borough', 'postcode', 'scores', 'scoreBreakdown', 'summary', 'createdAt', 'purchaseRequired']);
+  const additionalData = Object.fromEntries(Object.entries(reportData).filter(([key]) =>
+    !omittedReportDataKeys.has(key) && !isPoliticalReportField(key)));
   if (Object.keys(additionalData).length) {
     lines.push({ text: 'Additional report data', kind: 'section' });
     for (const [key, value] of Object.entries(additionalData)) {
@@ -274,6 +281,10 @@ const buildPdfBuffer = (
     }
   }
 
+  return renderTextPdf(lines);
+};
+
+const renderTextPdf = (lines: PdfTextLine[]): Buffer => {
   const expandedLines = lines.flatMap((line) => {
     const style = pdfTextStyles[line.kind];
     return wrapPdfText(line.text, style.maxChars).map((text) => ({ ...line, text }));
@@ -390,7 +401,11 @@ export const createScoreReportRequest = async (data: CreateScoreRequestDto, user
     });
   }
 
-  const reportData = data.reportData;
+  if (data.purchase && (!data.postcodeId || !data.reportData)) {
+    throw new ValidationError({ message: 'A postcode report is required for checkout', code: 'VALIDATION_ERROR' });
+  }
+  const reportData: Record<string, unknown> | undefined = data.reportData
+    && { ...data.reportData, purchaseRequired: data.purchase === true };
   const reportMeta = typeof reportData?.meta === 'object' && reportData.meta !== null
     ? reportData.meta as Record<string, unknown>
     : {};
@@ -413,7 +428,7 @@ export const createScoreReportRequest = async (data: CreateScoreRequestDto, user
     reportData: reportData as any,
   });
   await assignScoreReportOwner(report.scoreReportId, userId);
-  if (reportData) {
+  if (reportData && !data.purchase) {
     const completed = await completeGeneratedReport(userId, report.scoreReportId, {
       status: ScoreStatus.READY,
       overallScore,
@@ -430,7 +445,7 @@ export const createScoreReportRequest = async (data: CreateScoreRequestDto, user
     }
     return await getScoreReportById(report.scoreReportId);
   }
-  return report;
+  return data.purchase ? { scoreReportId: report.scoreReportId, status: report.status } : report;
 };
 
 export const getScoreReportOwner = (id: string) => findScoreReportOwner(id);
@@ -510,7 +525,8 @@ const generateScoreReportNow = async (id: string) => {
   const boroughScore = boroughResult.score;
   const postcodeScore = postcodeResult.score;
 
-  const reportData = buildReportPayload(
+  const storedData = report.reportData as Record<string, unknown> | null;
+  const reportData = storedData?.purchaseRequired === true ? storedData : buildReportPayload(
     report,
     borough?.name ?? null,
     (postcode as any)?.code ?? null,
@@ -662,6 +678,25 @@ export const generateScoreReportPdf = async (id: string, preparedForName = '') =
     });
   }
   return buildPdfBuffer(report, preparedForName);
+};
+
+export const generateBoroughReportPdf = async (boroughId: string) => {
+  const borough = await findBoroughById(boroughId);
+  if (!borough) {
+    throw new EntityNotFoundError({ message: 'Borough not found', code: 'ENTITY_NOT_FOUND' });
+  }
+  const result = calculateMetrics((borough.metrics ?? {}) as Record<string, unknown>);
+  const lines: PdfTextLine[] = [
+    { text: `RoomReview Borough Report: ${borough.name}`, kind: 'title' },
+    ...(borough.description ? [{ text: borough.description, kind: 'body' as const }] : []),
+    { text: 'RoomReview Score', kind: 'section' },
+    { text: result.score === null ? 'Score unavailable' : `${result.score}/100`, kind: 'body' },
+    { text: 'The borough score weights available measures of safety, affordability, amenities, health and education.', kind: 'muted' },
+  ];
+  for (const [category, score] of Object.entries(result.breakdown)) {
+    lines.push({ text: `${formatPdfLabel(category)}: ${score}/100`, kind: 'body' });
+  }
+  return renderTextPdf(lines);
 };
 
 export const _getScoreReportWorkerRetryDelayMsForTest = getScoreReportWorkerRetryDelayMs;

@@ -343,8 +343,9 @@ export const completeGeneratedReport = async (
   reportUpdate: ScoreReportUpdateInput,
 ) => {
   return prisma.$transaction(async (tx) => {
-    const reportOwners = await tx.$queryRaw<Array<{ userId: string }>>`
-      SELECT user_id AS "userId" FROM score_reports
+    const reportOwners = await tx.$queryRaw<Array<{ userId: string; purchaseRequired: boolean }>>`
+      SELECT user_id AS "userId", COALESCE("reportData"->'purchaseRequired' = 'true'::jsonb, false) AS "purchaseRequired"
+      FROM score_reports
       WHERE score_report_id = ${scoreReportId}
       LIMIT 1 FOR UPDATE
     `;
@@ -358,6 +359,9 @@ export const completeGeneratedReport = async (
         AND user_id = ${userId}::uuid AND status = 'PAID'
       LIMIT 1
     `;
+    if (reportOwners[0].purchaseRequired && paidOrders.length === 0) {
+      return false;
+    }
     const existingConsumption = await tx.$queryRaw<Array<{ consumptionId: string }>>`
       SELECT report_credit_consumption_id AS "consumptionId"
       FROM report_credit_consumptions
@@ -440,6 +444,7 @@ export const getBillingStatus = async (userId: string) => {
   const accountUserId = await getReportCreditAccountUserId(userId);
   const subscription = await findBillingSubscription(userId);
   const users = await prisma.$queryRaw<Array<{
+    email: string;
     trialStartedAt: Date | null;
     trialEndsAt: Date | null;
     creditsBalance: number | null;
@@ -447,13 +452,12 @@ export const getBillingStatus = async (userId: string) => {
     cycleReportsRemaining: number | null;
     cycleEndsAt: Date | null;
   }>>`
-    SELECT requester.trial_started_at AS "trialStartedAt",
+    SELECT requester.email, requester.trial_started_at AS "trialStartedAt",
       requester.trial_ends_at AS "trialEndsAt",
       user_credits.credits_balance AS "creditsBalance",
-      account_user.early_access_discount_eligible AS "earlyAccessDiscountEligible",
+      requester.early_access_discount_eligible AS "earlyAccessDiscountEligible",
       cycle.remaining AS "cycleReportsRemaining", cycle.period_end AS "cycleEndsAt"
     FROM users AS requester
-    LEFT JOIN users AS account_user ON account_user.user_id = ${accountUserId}::uuid
     LEFT JOIN user_credits ON user_credits.user_id = ${accountUserId}::uuid
     LEFT JOIN LATERAL (
       SELECT period.remaining, period.period_end FROM subscription_report_periods AS period
@@ -467,7 +471,8 @@ export const getBillingStatus = async (userId: string) => {
     ) AS cycle ON true
     WHERE requester.user_id = ${userId}::uuid LIMIT 1
   `;
-  const trial = users[0] ?? {
+  const { email, ...trial } = users[0] ?? {
+    email: '',
     trialStartedAt: null,
     trialEndsAt: null,
     creditsBalance: 0,
@@ -491,7 +496,9 @@ export const getBillingStatus = async (userId: string) => {
     cycleReportsRemaining: trial.cycleReportsRemaining,
     cycleEndsAt: trial.cycleEndsAt,
     monthlyReportAllowance,
-    earlyAccessDiscountEligible: trial.earlyAccessDiscountEligible,
+    earlyAccessDiscountEligible: Boolean(config.stripeFirstMonthPromoCode)
+      && config.stripeFirstMonthPromoEmails.has(email.toLowerCase())
+      && (!subscription || subscription.status === 'INCOMPLETE'),
     subscription: subscription ? {
       ...subscription,
       seatLimit: subscription.seatLimit ?? 0,

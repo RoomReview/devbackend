@@ -65,6 +65,10 @@ export const getScoreReport = async (req: AuthenticatedRequest, res: Response): 
   const id = getSingleParamValue(req.params.id);
   await paymentService.assertReportOwner(id, req.user!.userId);
   const data = await scoreReportService.getScoreReportById(id);
+  const reportData = data.reportData as Record<string, unknown> | null;
+  if (reportData?.purchaseRequired === true) {
+    await paymentService.assertPaidReportAccess(id, req.user!.userId);
+  }
 
   const response: ApiResponse<typeof data> = {
     success: true,

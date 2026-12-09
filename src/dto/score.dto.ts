@@ -1,4 +1,4 @@
-import { object, string, nativeEnum, record, unknown, type infer as _infer } from 'zod';
+import { boolean, object, string, nativeEnum, record, unknown, type infer as _infer } from 'zod';
 
 export enum ScoreStatus {
   WAITING = 'WAITING',
@@ -13,6 +13,7 @@ export const CreateScoreRequestDto = object({
   name: string().optional(),
   description: string().optional(),
   reportData: record(string(), unknown()).optional(),
+  purchase: boolean().optional(),
 });
 
 export type CreateScoreRequestDto = _infer<typeof CreateScoreRequestDto>;

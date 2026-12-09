@@ -91,6 +91,11 @@ export const config = {
     ),
   },
   stripeSecretKey: process.env.STRIPE_SECRET_KEY ?? '',
+  stripeFirstMonthPromoCode: process.env.STRIPE_FIRST_MONTH_PROMO_CODE?.trim() ?? '',
+  stripeFirstMonthPromoEmails: new Set(
+    (process.env.STRIPE_FIRST_MONTH_PROMO_EMAILS ?? '').split(',')
+      .map((email) => email.trim().toLowerCase()).filter(Boolean),
+  ),
   stripeWebhookSecret: process.env.STRIPE_WEBHOOK_SECRET ?? '',
   stripeReportPriceId: process.env.STRIPE_REPORT_PRICE_ID ?? '',
   stripeSubscriptionPriceId: process.env.STRIPE_SUBSCRIPTION_PRICE_ID ?? '',
