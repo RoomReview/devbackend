@@ -134,12 +134,25 @@ CHROMIUM_EXECUTABLE_PATH="$(node --input-type=module -e 'import { chromium } fro
 node --env-file="$RR_QA_ENV" --import "$RR_QA_FIXTURES" --import tsx --watch src/index.ts
 ```
 
-In another tab, start the tunnel to port 5000 using the domain configured for the Stripe Sandbox webhook.
+### Stripe webhook routing
+
+This local setup uses Stripe Sandbox → ngrok → Express on port 5000. The repository's nginx configuration serves the built frontend and has no webhook proxy. Start ngrok directly against the backend port. Keep Vite on port 3000 for Checkout return URLs.
 
 ```sh
 rr_qa_env="$(cygpath -m "$LOCALAPPDATA")/RoomReview/feat001-stripe-sandbox.env"
 rr_hook_origin=$(node --env-file="$rr_qa_env" -p 'new URL(process.env.STRIPE_WEBHOOK_PUBLIC_URL).origin')
 ngrok http 5000 --url "$rr_hook_origin"
+```
+
+With both the backend and tunnel running, verify the local and public routes from another tab. Both should return the backend's JSON message `Stripe webhook endpoint is ready; send Stripe events with POST`.
+
+```sh
+rr_qa_env="$(cygpath -m "$LOCALAPPDATA")/RoomReview/feat001-stripe-sandbox.env"
+rr_hook_url=$(node --env-file="$rr_qa_env" -p 'new URL(process.env.STRIPE_WEBHOOK_PUBLIC_URL).href')
+curl -fsS http://localhost:5000/api/v1/payments/webhook
+printf '\n'
+curl -fsS -H 'ngrok-skip-browser-warning: 1' "$rr_hook_url"
+printf '\n'
 ```
 
 In Stripe Sandbox, confirm the endpoint uses that domain and `/api/v1/payments/webhook`. Subscribe to `checkout.session.completed`, `checkout.session.expired`, `payment_intent.payment_failed`, `invoice.paid`, `customer.subscription.updated` and `customer.subscription.deleted`. After the first payment, check for a `2xx` response in Event deliveries. Use `4242 4242 4242 4242` for a successful payment and `4000 0000 0000 0002` for a decline, with expiry `12/34` and CVC `123`. [Stripe test cards](https://docs.stripe.com/testing)
