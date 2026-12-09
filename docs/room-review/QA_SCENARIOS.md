@@ -13,7 +13,7 @@ Use the running environment from the [QA setup runbook](QA_RUNBOOK.md). Mark eac
 | Articles | [Blog](http://localhost:3000/blog), [Classic WordPress fixture](http://localhost:3000/blog/qa-wordpress-article), [Gutenberg fixture](http://localhost:3000/blog/qa-wordpress-blocks) |
 | Sign-in | [Login](http://localhost:3000/login) |
 
-These are the accounts for the prepared local run `01`. If you seeded a new run, replace `01` with its run number. Use the shared password from `%LOCALAPPDATA%\RoomReview\qa-prep\test-account-password.txt` for the prepared run, or the password you entered during setup for a run you seeded yourself.
+These are the accounts for the prepared local run `01`. If you seeded a new run, replace `01` with its run number. Every account uses the local QA password `RoomReview-QA-Local-2026!`.
 
 | Use | Email |
 | --- | --- |
@@ -44,45 +44,54 @@ Use a private window or a separate browser profile when switching accounts. For 
 | Small Team | £149 | 50 | 5 | 4 |
 | Branch | £249 | 100 | 10 | 9 |
 
-1. Open `/pricing` while signed out. Check all four cards against the table, the note about unused subscription reports expiring at the end of the cycle and the £4.50 purchase option. Capture `01a-pricing.png`.
-2. Buy each plan with its corresponding account. Check the GBP amount in Stripe, then verify the active plan, allowance, remaining reports and renewal date in `/account`. Open team management and check the number of seats excluding the owner. For Professional, invite `qa-member-01@example.test` (substitute your run number) and confirm the invitation and subsequent membership use the same single seat. Capture `01b-<plan>-account.png` and `01c-team.png`.
-3. Grant the team owner two bonus reports through `/admin`. Sign in as the owner, generate one report and capture the remaining balance and renewal date. After a paid renewal, expect the new full allowance, both bonus reports and continued access to the previously downloaded report. Capture `01d-before-renewal.png`, `01e-renewal-invoice.png` and `01f-after-renewal.png`. See the renewal instructions in scenario 02.
-4. As `buyer`, start a one-off purchase from `/pricing`, select `NW1 6XE` and check that Stripe shows a one-time **£4.50** charge. Go back from Stripe or try the decline card and verify that the PDF remains locked. Resume with the successful card. After payment confirmation, wait for the report to become ready, download the PDF and reopen the report from `/account` after refreshing. Capture `01g-one-off-checkout.png`, `01h-unpaid.png` and `01i-paid-report.png`.
+1. Open [Pricing](http://localhost:3000/pricing) while signed out. Check all four cards against the table, the expiry note and the £4.50 purchase option. Capture `01a-pricing.png`.
+2. For each row, [sign in](http://localhost:3000/login), open [Pricing](http://localhost:3000/pricing) and buy the matching plan. Use Stripe card `4242 4242 4242 4242`, expiry `12/34`, CVC `123`. Check the GBP amount, then verify the active plan, allowance, remaining reports, renewal date and team seat cap in [Account](http://localhost:3000/account). Capture `01b-<plan>-account.png`.
+
+   | Plan | Email | Password |
+   | --- | --- | --- |
+   | Individual | `qa-individual-01@example.test` | `RoomReview-QA-Local-2026!` |
+   | Professional | `qa-professional-01@example.test` | `RoomReview-QA-Local-2026!` |
+   | Small Team | `qa-small-team-01@example.test` | `RoomReview-QA-Local-2026!` |
+   | Branch | `qa-branch-01@example.test` | `RoomReview-QA-Local-2026!` |
+
+3. [Sign in](http://localhost:3000/login) as `qa-professional-01@example.test` / `RoomReview-QA-Local-2026!`. In [Account](http://localhost:3000/account), invite `qa-member-01@example.test`. Open its captured invitation link in a separate browser profile and use `qa-member-01@example.test` / `RoomReview-QA-Local-2026!` if prompted to sign in. Return to the owner's [Account](http://localhost:3000/account) and confirm the invitation and accepted membership occupy the same seat. Capture `01c-team.png`.
+4. [Sign in](http://localhost:3000/login) as `roomrevievsuperpuperadmin@roomreview.co.uk` / `RoomReview-QA-Local-2026!`. In [Admin](http://localhost:3000/admin), grant two bonus reports to `qa-professional-01@example.test`. Switch accounts via [Login](http://localhost:3000/login) to `qa-professional-01@example.test` / `RoomReview-QA-Local-2026!`, [generate a report](http://localhost:3000/report?postcode=NW1%206XE#form) and capture the balance in [Account](http://localhost:3000/account). After the paid renewal in scenario 02, expect the full new allowance, both bonuses and continued access to the old report. Capture `01d-before-renewal.png`, `01e-renewal-invoice.png` and `01f-after-renewal.png`.
+5. [Sign in](http://localhost:3000/login) as `qa-buyer-01@example.test` / `RoomReview-QA-Local-2026!`. From [Pricing](http://localhost:3000/pricing), open the [one-off purchase form](http://localhost:3000/report?purchase=one-off#form) and select `NW1 6XE`. Confirm a one-time **£4.50** charge. Go back or try `4000 0000 0000 0002` and verify the PDF stays locked. Resume with `4242 4242 4242 4242`, expiry `12/34`, CVC `123`. Wait for the report to become ready, download it and reopen it from [Account](http://localhost:3000/account) after refreshing. Capture `01g-one-off-checkout.png`, `01h-unpaid.png` and `01i-paid-report.png`.
 
 ### 02 · First-payment promo code
 
-1. As `promo`, start **Individual Agent** checkout with the code field empty. Expect **£35**. Capture `02a-no-auto-discount.png` and go back before paying.
-2. Try an invalid code and verify that checkout does not proceed. Enter `ROOMREVIEW-QA50` as `promo`, verify **£17.50** and pay. Capture `02b-first-invoice.png`. Repeat the code check with a fresh account outside the allowlist and capture `02c-ineligible.png`. If the field is hidden, capture that screen and verify that the checkout shows the full price.
+1. [Sign in](http://localhost:3000/login) as `qa-promo-01@example.test` / `RoomReview-QA-Local-2026!`. Open [Pricing](http://localhost:3000/pricing) and start **Individual Agent** checkout with the code field empty. Expect **£35**. Capture `02a-no-auto-discount.png` and go back before paying.
+2. On [Pricing](http://localhost:3000/pricing), try an invalid code, then enter `ROOMREVIEW-QA50`. Verify **£17.50** and pay with `4242 4242 4242 4242`, expiry `12/34`, CVC `123`. Capture `02b-first-invoice.png`. In a separate session, [sign in](http://localhost:3000/login) as `qa-buyer-01@example.test` / `RoomReview-QA-Local-2026!` and reopen [Pricing](http://localhost:3000/pricing). Check that the code is unavailable for this account and checkout shows full price. Capture `02c-ineligible.png`.
 3. Verify that the second paid invoice for the same sandbox subscription is **£35**. Capture `02d-renewal-invoice.png` with the date and amount. [Stripe Test Clocks](https://docs.stripe.com/billing/testing/test-clocks/simulate-subscriptions)
 
 **Renewal procedure.** Open the subscription in Stripe Sandbox and select **Run simulation** if available. Advance to the next billing period and wait for the second invoice to be paid and `invoice.paid` delivery to return `2xx`. Verify the invoice amount in Stripe. For the RoomReview balance, open `/account` once the new billing period has started according to the database clock. Stripe Test Clock advances Stripe time only. If Stripe cannot simulate that subscription or the new period is still in the future for the app, mark the affected check `BLOCKED` and attach the evidence you have. The check requires the invoice from the original subscription.
 
 ### 03 · Edit and reformat published articles
 
-1. As `editor`, open `/blog`. Create a draft with a heading, list, link and image. Preview and publish it. Save the URL and capture `03a-published-before.png`.
+1. [Sign in](http://localhost:3000/login) as `roomrevievsuperpuperadmin@roomreview.co.uk` / `RoomReview-QA-Local-2026!`. Open [Blog](http://localhost:3000/blog) and create a draft with a heading, list, link and image. Preview and publish it. Save the URL and capture `03a-published-before.png`.
 2. Open **Edit** on the published article. Change a heading, a list and the image size or alignment. Save, open the original URL in a guest tab and refresh. Verify that the article is still published at the same URL, the edits are visible and the text and images fit a viewport about 390 px wide. Capture `03b-edit.png`, `03c-after.png` and `03d-mobile.png`.
 3. Create a separate draft and attach a two-page PDF with a recognisable layout. Compare page order and layout against the original in preview and after publication. Edit the article title and verify that the attachment persists. To test a layout change, replace the original PDF. Capture `03e-pdf-preview.png` and `03f-pdf-published.png`.
-4. Open `/blog/qa-wordpress-article` and `/blog/qa-wordpress-blocks` on the same backend. Edit the classic and Gutenberg fixtures, save and refresh to confirm the formatting persists. Capture `03g-wordpress.png`. The fixture keeps edits until the backend restarts.
+4. Open the [classic WordPress article](http://localhost:3000/blog/qa-wordpress-article) and the [Gutenberg article](http://localhost:3000/blog/qa-wordpress-blocks). Edit both as the same admin, save and refresh to confirm the formatting persists. Capture `03g-wordpress.png`. The fixture keeps edits until the backend restarts.
 
 ### 04 · Borough page
 
-Search for `Camden` from the homepage and open the result. Verify that the borough page shows a RoomReview Score out of 100 and a **Download Report** button near the top. Download and open the PDF. Confirm the borough name, score and category breakdown. Capture `04a-borough.png` and `04b-borough-pdf.png`.
+Open [Camden](http://localhost:3000/borough/camden). Verify that the borough page shows a RoomReview Score out of 100 and a **Download Report** button near the top. Download and open the PDF. Confirm the borough name, score and category breakdown. Capture `04a-borough.png` and `04b-borough-pdf.png`.
 
 ### 05 · Report page
 
-Open `/report` at the top of the page with no `#form` fragment. Verify that **Generate a Report** is the first section under the page title. Capture `05-report-first-section.png`.
+Open [Report](http://localhost:3000/report) at the top of the page. Verify that **Generate a Report** is the first section under the page title. Capture `05-report-first-section.png`.
 
 ### 06 · Postcode pages
 
-Open `/postcode/nw1-6xe`, click **Generate a Report** and verify that `NW1 6XE` is prefilled. Capture `06a-postcode-cta.png` and `06b-prefilled-report.png`. Repeat at `/postcode/nw1-2db` and verify that the form prefills `NW1 2DB`.
+Open [NW1 6XE](http://localhost:3000/postcode/nw1-6xe), click **Generate a Report** and verify that `NW1 6XE` is prefilled. Capture `06a-postcode-cta.png` and `06b-prefilled-report.png`. Repeat for [NW1 2DB](http://localhost:3000/postcode/nw1-2db) and verify that the form prefills `NW1 2DB`.
 
 ### 07 · Homepage search
 
-Use the main search bar on `/` to submit `Camden`, `nw16xe` and `NW1` separately. Expect the Camden borough page, the `NW1 6XE` detail page and the filtered list for `NW1`, respectively. Capture `07a-home-borough.png`, `07b-home-postcode.png` and `07c-home-outcode.png` with the destination URL visible.
+Use the main search bar on the [homepage](http://localhost:3000/) to submit `Camden`, `nw16xe` and `NW1` separately. Expect the Camden borough page, the `NW1 6XE` detail page and the filtered list for `NW1`, respectively. Capture `07a-home-borough.png`, `07b-home-postcode.png` and `07c-home-outcode.png` with the destination URL visible.
 
 ### 08 · Generated report content
 
-Open the finished `NW1 6XE` report in the browser and download its PDF. Verify that the methodology note describes safety, affordability, amenities, health and education, and explains the 55% borough and 45% postcode blend when both scores are available. Inspect both outputs and verify that the Political Landscape section has been removed. Repeat for buyer and investor views where both are available. Save `08a-score-note.png`, `08b-score-note-pdf.png` and the PDFs.
+[Sign in](http://localhost:3000/login) as `qa-buyer-01@example.test` / `RoomReview-QA-Local-2026!`. Open the finished `NW1 6XE` report from [Account](http://localhost:3000/account) and download its PDF. Verify that the methodology note describes safety, affordability, amenities, health and education, and explains the 55% borough and 45% postcode blend when both scores are available. Inspect both outputs and verify that the Political Landscape section has been removed. Repeat for buyer and investor views where both are available. Save `08a-score-note.png`, `08b-score-note-pdf.png` and the PDFs.
 
 ## 3. Evidence to share
 

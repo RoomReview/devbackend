@@ -174,15 +174,13 @@ Open `http://localhost:3000`. If the PDF fails to render, check the Chromium pat
 
 ### Test accounts
 
-This block creates or updates accounts in the local QA database and gives the agent accounts test teams. It checks the database address before writing. Enter a shared password for the fixture accounts. For a fresh set of buyers, choose a new `RR_QA_RUN` and use the same value in the backend launch command.
+This block creates or updates accounts in the local QA database and gives the agent accounts test teams. It checks the database address before writing. Every fixture uses the shared local password `RoomReview-QA-Local-2026!`. For a fresh set of buyers, choose a new `RR_QA_RUN` and use the same value in the backend launch command.
 
 ```sh
 cd /c/Users/AdamMudrak/ProgrammingProjects/dotcode/all_room_review/devbackend
 export RR_QA_RUN=01
 export DATABASE_URL='postgresql://roomreview_qa:qa_local_only@127.0.0.1:55433/roomreview_qa?schema=public'
-read -r -s -p 'Choose a password for the local QA accounts: ' RR_QA_PASSWORD
-printf '\n'
-RR_QA_PASSWORD="$RR_QA_PASSWORD" node --import tsx --input-type=module <<'JS'
+RR_QA_PASSWORD='RoomReview-QA-Local-2026!' node --import tsx --input-type=module <<'JS'
 const url = new URL(process.env.DATABASE_URL ?? '');
 if (url.hostname !== '127.0.0.1' || url.port !== '55433' || url.pathname !== '/roomreview_qa') {
   process.exitCode = 1;
@@ -206,7 +204,10 @@ if (url.hostname !== '127.0.0.1' || url.port !== '55433' || url.pathname !== '/r
       for (const [label, role] of fixtures) {
         const email = label === 'editor' ? 'roomrevievsuperpuperadmin@roomreview.co.uk' : `qa-${label}-${run}@example.test`;
         const profile = { firstName: 'QA', lastName: label.replaceAll('-', ' '), role, passwordHash, isActive: true, isEmailVerified: true, verifiedAt: new Date() };
-        const user = await prisma.user.upsert({ where: { email }, create: { email, ...profile }, update: profile });
+        const existing = await prisma.user.findFirst({ where: { email: { equals: email, mode: 'insensitive' } } });
+        const user = existing
+          ? await prisma.user.update({ where: { userId: existing.userId }, data: profile })
+          : await prisma.user.create({ data: { email, ...profile } });
         if (role === 'AGENT' && label !== 'member') {
           await prisma.agency.upsert({
             where: { ownerUserId: user.userId },
@@ -222,7 +223,6 @@ if (url.hostname !== '127.0.0.1' || url.port !== '55433' || url.pathname !== '/r
   }
 }
 JS
-unset RR_QA_PASSWORD
 ```
 
 Use `individual`, `professional`, `small-team` and `branch` to buy the four plans. `promo` is eligible for the first-payment code, `buyer` has no subscription and `member` receives the team invitation. `editor` is a local copy of an allowlisted admin and can edit published articles and grant report credits through `/admin`. The email fixture captures mail for the `example.test` accounts.
