@@ -38,6 +38,8 @@ const printStyles = `
   .buyer-report-document { width: 100% !important; max-width: none !important; margin: 0 !important; overflow: visible !important; border: 0 !important; border-radius: 0 !important; box-shadow: none !important; }
   .buyer-report-document > main { padding: 0 !important; }
   .buyer-report-print-control { display: none !important; }
+  .buyer-report-pdf-attribution { display: block; margin-top: 12px; color: #334155; font: 600 11px Arial, sans-serif; }
+  .buyer-report-page > .buyer-report-pdf-attribution { text-align: center; break-inside: avoid; }
   .buyer-report-document > header,
   .buyer-report-document > main > section:not(.buyer-report-allow-page-break, .buyer-report-page-break-group) {
     break-inside: avoid !important;
@@ -51,12 +53,18 @@ const printStyles = `
   }
 `;
 
+const pdfAttributionSlot = '<span class="buyer-report-pdf-attribution"></span>';
+const pdfAttributionLink = '<a href="https://roomreview.co.uk" style="color: inherit; text-decoration: underline;">Powered by RoomReview</a>';
+
 export const renderAreaReportPdf = async (report: AreaReportPdfRequest): Promise<Buffer> => {
   const htmlWithoutClientAttribution = report.html.replace(
     /<a\b(?=[^>]*\bhref=["']https:\/\/roomreview\.co\.uk\/?["'])[^>]*>\s*Powered by RoomReview\s*<\/a>/gi,
     '',
   );
-  const html = safeHtml(htmlWithoutClientAttribution);
+  const validatedHtml = safeHtml(htmlWithoutClientAttribution);
+  const html = validatedHtml.includes(pdfAttributionSlot)
+    ? validatedHtml.replace(pdfAttributionSlot, `<span class="buyer-report-pdf-attribution">${pdfAttributionLink}</span>`)
+    : `${validatedHtml}<footer class="buyer-report-pdf-attribution">${pdfAttributionLink}</footer>`;
   const css = safeCss(report.css);
   let browser: Browser;
   try {
@@ -95,7 +103,7 @@ export const renderAreaReportPdf = async (report: AreaReportPdfRequest): Promise
       await route.abort();
     });
     await page.setContent(
-      `<!doctype html><html><head><meta charset="utf-8"><style>${css}\n${printStyles}</style></head><body><div class="buyer-report-page">${html}<footer style="break-inside: avoid; page-break-inside: avoid; margin: 16px auto 0; padding: 12px 0; border-top: 1px solid #cbd5e1; color: #334155; text-align: center; font: 600 12px Arial, sans-serif;"><a href="https://roomreview.co.uk" style="color: inherit; text-decoration: underline;">Powered by RoomReview</a></footer></div></body></html>`,
+      `<!doctype html><html><head><meta charset="utf-8"><style>${css}\n${printStyles}</style></head><body><div class="buyer-report-page">${html}</div></body></html>`,
       { waitUntil: 'load', timeout: 20_000 },
     );
     return await page.pdf({

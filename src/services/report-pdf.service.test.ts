@@ -29,6 +29,18 @@ describe('report-pdf.service', () => {
     assert.match(pdfText, /\/URI \(https:\/\/roomreview\.co\.uk\/?\)/);
   });
 
+  it('uses the attribution inside the sources section without adding another footer', async () => {
+    const pdf = await renderAreaReportPdf({
+      postcode: 'BR1 1AB',
+      html: '<div class="buyer-report-document"><main><section>Area summary</section><section>About this report <span class="buyer-report-pdf-attribution"></span></section></main></div>',
+      css: 'section { height: 480px; }',
+    });
+    const pdfText = pdf.toString('latin1');
+
+    assert.strictEqual((pdfText.match(/\/Type\s*\/Page\b/g) ?? []).length, 1);
+    assert.strictEqual((pdfText.match(/\/Subtype \/Link/g) ?? []).length, 1);
+  });
+
   it('flows long report sections across the required number of A4 pages', async () => {
     const pdf = await renderAreaReportPdf({
       postcode: 'BR1 1AB',
