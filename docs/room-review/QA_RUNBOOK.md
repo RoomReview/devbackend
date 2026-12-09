@@ -6,6 +6,21 @@ Run both `feat-001` checkouts against local PostgreSQL and Stripe Sandbox. Mark 
 
 Start Docker Desktop and use Git Bash (`C:\Program Files\Git\bin\bash.exe`). You also need Node.js, npm, ngrok and access to Stripe Sandbox. Run each long-running service in its own terminal tab.
 
+### Clear the previous QA run
+
+Stop the previous RoomReview QA frontend, backend and ngrok tunnel with `Ctrl+C` in their own terminals. Save any screenshots, PDFs or captured invitations you need from that run before resetting it. The commands below delete the dedicated QA container and its PostgreSQL data, along with the captured QA mail. On a first run with empty Docker, the container step is skipped.
+
+```sh
+if docker container inspect roomreview-e2e-postgres >/dev/null 2>&1; then
+  docker stop roomreview-e2e-postgres && docker rm -v roomreview-e2e-postgres
+fi
+rm -f -- "$(cygpath -u "$TEMP")/roomreview-qa-mail-capture.ndjson"
+```
+
+Choose an unused `RR_QA_RUN` for the new accounts and use it in both the backend and account setup commands. Existing Stripe Sandbox invoices and subscriptions remain available as evidence of earlier runs. Start the browser checks in a fresh private window or browser profile to clear the previous RoomReview session.
+
+### Check out the code and install dependencies
+
 ```sh
 cd /c/Users/AdamMudrak/ProgrammingProjects/dotcode/all_room_review/devbackend
 git status --short --branch
