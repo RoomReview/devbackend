@@ -1,5 +1,30 @@
 import { randomUUID } from 'node:crypto';
 import prisma from '@/config/database';
+import type { Prisma } from '@/generated/prisma/client';
+import { ValidationError } from '@/utils/custom-error';
+
+type BlogPdf = { filename: string; content: Buffer };
+type BlogPostInput = {
+  title: string;
+  author: string;
+  excerpt: string;
+  content: string;
+  featuredImage: string | null;
+};
+
+const findPdfFilename = async (id: string, db: Pick<typeof prisma, '$queryRaw'> = prisma) => {
+  const [pdf] = await db.$queryRaw<Array<{ filename: string }>>`
+    SELECT filename FROM blog_post_pdfs WHERE blog_post_id = ${id}::uuid
+  `;
+  return pdf?.filename ?? null;
+};
+
+const savePdf = (tx: Prisma.TransactionClient, id: string, pdf: BlogPdf) => tx.$executeRaw`
+  INSERT INTO blog_post_pdfs (blog_post_id, filename, content)
+  VALUES (${id}::uuid, ${pdf.filename}, ${pdf.content})
+  ON CONFLICT (blog_post_id) DO UPDATE
+  SET filename = EXCLUDED.filename, content = EXCLUDED.content
+`;
 
 export const blogPostRepository = {
   findPublished: () =>
@@ -30,13 +55,19 @@ export const blogPostRepository = {
       include: { blog_categories: true, blog_tags: true },
     }),
 
-  createDraft: (post: {
-    title: string;
-    author: string;
-    excerpt: string;
-    content: string;
-    featuredImage: string | null;
-  }) => {
+  findPdfFilename,
+
+  findPdf: async (id: string, status: 'DRAFT' | 'PUBLISHED') => {
+    const [pdf] = await prisma.$queryRaw<Array<{ filename: string; content: Uint8Array }>>`
+      SELECT pdf.filename, pdf.content
+      FROM blog_post_pdfs AS pdf
+      JOIN blog_posts AS post USING (blog_post_id)
+      WHERE post.blog_post_id = ${id}::uuid AND post.status::text = ${status}
+    `;
+    return pdf ?? null;
+  },
+
+  createDraft: (post: BlogPostInput, pdf?: BlogPdf) => {
     const id = randomUUID();
     const baseSlug =
       post.title
@@ -47,7 +78,7 @@ export const blogPostRepository = {
         .replace(/^-|-$/g, '')
         .slice(0, 180) || 'blog-post';
 
-    return prisma.blog_posts.create({
+    const create = (db: Pick<typeof prisma, 'blog_posts'>) => db.blog_posts.create({
       data: {
         blog_post_id: id,
         title: post.title,
@@ -62,19 +93,21 @@ export const blogPostRepository = {
       },
       include: { blog_categories: true, blog_tags: true },
     });
+    if (!pdf) return create(prisma);
+    return prisma.$transaction(async (tx) => {
+      const created = await create(tx);
+      await savePdf(tx, id, pdf);
+      return created;
+    });
   },
 
   update: (
     id: string,
-    post: {
-      title: string;
-      author: string;
-      excerpt: string;
-      content: string;
-      featuredImage: string | null;
-    },
-  ) =>
-    prisma.blog_posts.update({
+    post: BlogPostInput,
+    pdf?: BlogPdf | null,
+  ) => prisma.$transaction(async (tx) => {
+    // Updating the article first locks the row until its attachment is saved.
+    const updated = await tx.blog_posts.update({
       where: { blog_post_id: id },
       data: {
         title: post.title,
@@ -85,7 +118,14 @@ export const blogPostRepository = {
         updated_at: new Date(),
       },
       include: { blog_categories: true, blog_tags: true },
-    }),
+    });
+    if (pdf) await savePdf(tx, id, pdf);
+    if (pdf === null) await tx.$executeRaw`DELETE FROM blog_post_pdfs WHERE blog_post_id = ${id}::uuid`;
+    if (!post.content && !(await findPdfFilename(id, tx))) {
+      throw new ValidationError({ message: 'Add article content or attach a PDF.', code: 'VALIDATION_ERROR' });
+    }
+    return updated;
+  }),
 
   publish: (id: string, publishedAt: Date | null) =>
     prisma.blog_posts.update({

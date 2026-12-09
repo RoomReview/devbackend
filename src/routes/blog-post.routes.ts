@@ -6,6 +6,7 @@ import { validateRequest } from '@/middleware/validation.middleware';
 import {
   BlogPostIdParamsDto,
   CreateBlogPostDto,
+  UpdateBlogPostDto,
   UploadBlogFeaturedImageDto,
   UpdateWordPressBlogPostDto,
   WordPressBlogPostIdParamsDto,
@@ -18,6 +19,9 @@ router.get(
   blogPostController.getBlogPostFeaturedImage,
 );
 router.get('/', blogPostController.getAllBlogPosts);
+router.get('/preview/:id/pdf', authenticate, authorize('create:blog'),
+  validateRequest({ params: BlogPostIdParamsDto }), blogPostController.getDraftBlogPostPdf);
+router.get('/:id/pdf', validateRequest({ params: BlogPostIdParamsDto }), blogPostController.getPublishedBlogPostPdf);
 router.get(
   '/preview/:id',
   authenticate,
@@ -65,7 +69,7 @@ router.put(
   auditAdminAction,
   validateRequest({
     params: BlogPostIdParamsDto,
-    body: CreateBlogPostDto,
+    body: UpdateBlogPostDto,
   }),
   blogPostController.updateBlogPost,
 );

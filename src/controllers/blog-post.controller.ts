@@ -2,7 +2,8 @@ import type { Request, Response } from 'express';
 import type { ApiResponse } from '@/types';
 import { blogPostRepository } from '@/repositories/blog-post.repository';
 import config from '@/config';
-import { CustomError, EntityNotFoundError } from '@/utils/custom-error';
+import { CustomError, EntityNotFoundError, ValidationError } from '@/utils/custom-error';
+import { BLOG_PDF_MAX_BYTES } from '@/dto/blog-post.dto';
 import logger from '@/utils/logger';
 import {
   getBlogFeaturedImage,
@@ -48,6 +49,7 @@ interface WordPressEditablePost extends WordPressEmbeddedPost {
 }
 
 interface BlogPost {
+  pdfFilename?: string;
   id: string;
   slug: string;
   date: string;
@@ -251,6 +253,7 @@ const mapDatabasePost = (
     Awaited<ReturnType<typeof blogPostRepository.findByIdWithRelations>>
   >,
   includeContent = false,
+  pdfFilename?: string | null,
 ): BlogPost => ({
   id: post.blog_post_id,
   slug: post.slug,
@@ -259,11 +262,25 @@ const mapDatabasePost = (
   title: post.title,
   excerpt: post.excerpt,
   ...(includeContent ? { content: post.content } : {}),
+  ...(pdfFilename ? { pdfFilename } : {}),
   author: post.author || 'RoomReview Editorial',
   image: post.featured_image ?? '',
   categories: post.blog_categories ? [post.blog_categories.name] : [],
   tags: post.blog_tags.map((tag) => tag.name),
 });
+
+const mapDatabasePostDetail = async (post: Parameters<typeof mapDatabasePost>[0]) =>
+  mapDatabasePost(post, true, await blogPostRepository.findPdfFilename(post.blog_post_id));
+
+const decodeBlogPdf = (pdf: { filename: string; base64: string }) => {
+  const content = Buffer.from(pdf.base64, 'base64');
+  if (content.length > BLOG_PDF_MAX_BYTES || content.toString('base64') !== pdf.base64
+    || !/^%PDF-\d\.\d/.test(content.toString('ascii', 0, 8))
+    || !content.subarray(-1024).includes(Buffer.from('%%EOF'))) {
+    throw new ValidationError({ message: 'Choose a valid PDF file up to 20 MB.', code: 'VALIDATION_ERROR' });
+  }
+  return { filename: pdf.filename, content };
+};
 
 export const getAllBlogPosts = async (
   req: Request,
@@ -349,7 +366,7 @@ export const getBlogPostById = async (
     res.status(200).json({
       success: true,
       statusCode: 200,
-      data: mapDatabasePost(databasePost, true),
+      data: await mapDatabasePostDetail(databasePost),
       message: 'Blog post fetched successfully',
     });
     return;
@@ -460,7 +477,7 @@ export const getDraftBlogPostPreview = async (
   res.status(200).json({
     success: true,
     statusCode: 200,
-    data: mapDatabasePost(draft, true),
+    data: await mapDatabasePostDetail(draft),
     message: 'Blog draft preview fetched successfully',
   });
 };
@@ -496,7 +513,7 @@ export const getBlogPostBySlug = async (
     res.status(200).json({
       success: true,
       statusCode: 200,
-      data: mapDatabasePost(databasePost, true),
+      data: await mapDatabasePostDetail(databasePost),
       message: 'Blog post fetched successfully',
     });
     return;
@@ -540,19 +557,20 @@ export const createBlogPost = async (
 ): Promise<void> => {
   const title = req.body.title as string;
   const content = req.body.content as string;
+  const pdf = req.body.pdf ? decodeBlogPdf(req.body.pdf) : undefined;
   const post = await blogPostRepository.createDraft({
     title,
     author: (req.body.author as string | undefined) ?? 'RoomReview Editorial',
     excerpt: (req.body.excerpt as string | undefined) ?? content.slice(0, 300),
     content,
     featuredImage: (req.body.featuredImage as string | null | undefined) ?? null,
-  });
+  }, pdf);
 
   blogPostsCache.clear();
   const response: ApiResponse<BlogPost> = {
     success: true,
     statusCode: 201,
-    data: mapDatabasePost(post, true),
+    data: mapDatabasePost(post, true, pdf?.filename),
     message: 'Blog post saved as a draft in RoomReview',
   };
   res.status(201).json(response);
@@ -577,7 +595,7 @@ export const publishBlogPost = async (
   const response: ApiResponse<BlogPost> = {
     success: true,
     statusCode: 200,
-    data: mapDatabasePost(post, true),
+    data: await mapDatabasePostDetail(post),
     message: 'Blog post published successfully',
   };
   res.status(200).json(response);
@@ -597,6 +615,7 @@ export const updateBlogPost = async (
     });
   }
 
+  const pdf = req.body.pdf ? decodeBlogPdf(req.body.pdf) : req.body.pdf as null | undefined;
   const post = await blogPostRepository.update(id, {
     title: req.body.title as string,
     author: (req.body.author as string | undefined) ?? existingPost.author,
@@ -608,16 +627,28 @@ export const updateBlogPost = async (
       req.body.featuredImage === undefined
         ? existingPost.featured_image
         : (req.body.featuredImage as string | null),
-  });
+  }, pdf);
   blogPostsCache.clear();
   const response: ApiResponse<BlogPost> = {
     success: true,
     statusCode: 200,
-    data: mapDatabasePost(post, true),
+    data: await mapDatabasePostDetail(post),
     message: 'Blog post updated successfully',
   };
   res.status(200).json(response);
 };
+
+const sendBlogPostPdf = (status: 'DRAFT' | 'PUBLISHED') => async (req: Request, res: Response) => {
+  const id = String(req.params.id);
+  const pdf = await blogPostRepository.findPdf(id, status);
+  if (!pdf) {
+    throw new EntityNotFoundError({ message: 'Article PDF not found', code: 'ENTITY_NOT_FOUND' });
+  }
+  res.set('Cache-Control', 'no-store').attachment(pdf.filename).type('application/pdf').send(Buffer.from(pdf.content));
+};
+
+export const getPublishedBlogPostPdf = sendBlogPostPdf('PUBLISHED');
+export const getDraftBlogPostPdf = sendBlogPostPdf('DRAFT');
 
 export const uploadBlogPostFeaturedImage = async (
   req: Request,

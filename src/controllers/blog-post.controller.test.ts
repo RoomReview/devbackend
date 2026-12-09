@@ -238,6 +238,7 @@ describe('blog post controller', () => {
   it('serves published RoomReview database posts without contacting WordPress', async (context) => {
     let wordPressRequested = false;
     const now = new Date('2026-11-03T10:00:00.000Z');
+    context.mock.method(blogPostRepository, 'findPdfFilename', async () => 'guide.pdf');
     context.mock.method(
       blogPostRepository,
       'findPublishedBySlug',
