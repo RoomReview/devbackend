@@ -106,6 +106,8 @@ describe('score-report.service (pure functions)', () => {
         borough: 'Islington',
         postcode: 'N1 9GU',
         summary: 'Area score summary',
+        politicalLandscape: { majority: 'Hidden political field' },
+        localContext: { votingData: 'Hidden nested political field', transport: 'Local buses' },
         scoreBreakdown: { borough: { transport: 0, affordability: 44 } },
       },
     };
@@ -118,6 +120,10 @@ describe('score-report.service (pure functions)', () => {
     const pdfText = buf.toString('utf8');
     assert.ok(pdfText.includes('Prepared for: Admin User'));
     assert.ok(pdfText.includes('Borough - Safety: 90'));
+    assert.ok(pdfText.includes('55% borough and 45% postcode'));
+    assert.ok(pdfText.includes('Local buses'));
+    assert.ok(!pdfText.includes('Hidden political field'));
+    assert.ok(!pdfText.includes('Hidden nested political field'));
     assert.ok(pdfText.includes('Report details'));
     assert.ok(pdfText.includes('Powered by RoomReview'));
     assert.ok(pdfText.includes('https://roomreview.co.uk'));

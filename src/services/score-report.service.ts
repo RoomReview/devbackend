@@ -2,7 +2,7 @@ import {
   createScoreReport,
   findScoreReportById,
   updateScoreReport,
-  assignScoreReportOwner,
+  requeueFailedScoreReport,
   deleteScoreReport,
   findScoreReportOwner,
   recoverScoreReportJobs,
@@ -418,6 +418,7 @@ export const createScoreReportRequest = async (data: CreateScoreRequestDto, user
     : undefined;
 
   const report = await createScoreReport({
+    user: { connect: { userId } },
     borough: data.boroughId ? { connect: { boroughId: data.boroughId } } : undefined,
     postcode: data.postcodeId ? { connect: { postcodeId: data.postcodeId } } : undefined,
     name: data.name,
@@ -427,7 +428,6 @@ export const createScoreReportRequest = async (data: CreateScoreRequestDto, user
     scoreBreakdown: (reportData?.scoreBreakdown ?? reportData?.availableScoreCategories) as any,
     reportData: reportData as any,
   });
-  await assignScoreReportOwner(report.scoreReportId, userId);
   if (reportData && !data.purchase) {
     const completed = await completeGeneratedReport(userId, report.scoreReportId, {
       status: ScoreStatus.READY,
@@ -614,10 +614,10 @@ export const startScoreReportWorker = async () => {
 
 export const enqueueScoreReportGeneration = async (id: string) => {
   const report = await getScoreReportById(id);
-  if (report.status === ScoreStatus.GENERATING || report.status === ScoreStatus.READY) {
+  if (report.status !== ScoreStatus.FAILED) {
     return report;
   }
-  await updateScoreReport(id, { status: ScoreStatus.WAITING, failureReason: null });
+  await requeueFailedScoreReport(id);
   return await getScoreReportById(id);
 };
 

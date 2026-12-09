@@ -80,6 +80,12 @@ export const findOrCreatePostcodeReportOrder = (
   if (existing?.status === 'PAID' || (existing?.status === 'PENDING' && existing.orderId !== expiredOrderId)) {
     return existing;
   }
+  if (existing?.status === 'PENDING') {
+    await tx.$executeRaw`
+      UPDATE report_orders SET status = 'CANCELLED', updated_at = CURRENT_TIMESTAMP
+      WHERE order_id = ${existing.orderId}::uuid AND status = 'PENDING'
+    `;
+  }
   return createReportOrder(userId, scoreReportId, amount, currency, tx);
 });
 

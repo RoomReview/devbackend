@@ -66,6 +66,13 @@ export const updateScoreReport = async (
   });
 };
 
+export const requeueFailedScoreReport = async (scoreReportId: string) => {
+  await prisma.scoreReport.updateMany({
+    where: { scoreReportId, status: 'FAILED', deletedAt: null },
+    data: { status: 'WAITING', failureReason: null },
+  });
+};
+
 export const recoverScoreReportJobs = async () => {
   await prisma.$executeRaw`
     UPDATE score_reports

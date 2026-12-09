@@ -1,12 +1,15 @@
 import assert from 'node:assert/strict';
 import { describe, it, mock } from 'node:test';
 import type { Request, Response } from 'express';
+import config from '@/config';
 import { blogPostRepository } from '@/repositories/blog-post.repository';
 import {
   createBlogPost,
   getAllBlogPosts,
   getBlogPostById,
   getBlogPostBySlug,
+  getWordPressBlogPostForEditing,
+  updateWordPressBlogPost,
 } from './blog-post.controller';
 
 const createRequest = (
@@ -36,6 +39,37 @@ const jsonResponse = (body: unknown, headers?: Record<string, string>) =>
   new Response(JSON.stringify(body), { status: 200, headers });
 
 describe('blog post controller', () => {
+  it('loads raw WordPress blocks and saves formatting without changing the slug or publication status', async (context) => {
+    const { wordpressUsername, wordpressApplicationPassword } = config;
+    context.after(() => { Object.assign(config, { wordpressUsername, wordpressApplicationPassword }); });
+    Object.assign(config, { wordpressUsername: 'editor', wordpressApplicationPassword: 'test-credential' });
+    const content = '<!-- wp:paragraph --><p><strong>Updated</strong></p><!-- /wp:paragraph -->';
+    const post = {
+      id: 42, slug: 'area-guide', status: 'publish', date: '2026-12-07T00:00:00',
+      title: { rendered: 'Area guide', raw: 'Area guide' },
+      excerpt: { rendered: '', raw: '' },
+      content: { rendered: '<p><strong>Updated</strong></p>', raw: content },
+    };
+    let writeRequest: unknown;
+    context.mock.method(globalThis, 'fetch', async (input: URL | RequestInfo, init?: RequestInit) => {
+      const url = new URL(input.toString());
+      assert.equal(url.pathname.endsWith('/posts/42'), true);
+      assert.equal(url.searchParams.get('context'), 'edit');
+      assert.equal(new Headers(init?.headers).has('authorization'), true);
+      if (init?.method === 'POST') writeRequest = JSON.parse(String(init.body));
+      return jsonResponse(post);
+    });
+
+    const editorResponse = createResponse();
+    await getWordPressBlogPostForEditing(createRequest({}, '42'), editorResponse);
+    assert.equal((editorResponse.body as { data: { content: string } }).data.content, content);
+
+    const saveResponse = createResponse();
+    await updateWordPressBlogPost(createRequest({}, '42', '', { title: 'Area guide', excerpt: '', content }), saveResponse);
+    assert.deepEqual(writeRequest, { title: 'Area guide', excerpt: '', content });
+    assert.equal((saveResponse.body as { data: { slug: string } }).data.slug, 'area-guide');
+  });
+
   it('loads lightweight summaries and batches article metadata for the listing', async (context) => {
     context.mock.method(blogPostRepository, 'findPublished', async () => []);
     const requestedUrls: URL[] = [];
@@ -288,8 +322,10 @@ describe('blog post controller', () => {
     assert.equal(response.statusCode, 201);
     assert.deepEqual(savedDraft, {
       title: 'Database article',
+      author: 'RoomReview Editorial',
       excerpt: 'Article body',
       content: 'Article body',
+      featuredImage: null,
     });
     assert.equal(
       (response.body as { data: { id: string } }).data.id,

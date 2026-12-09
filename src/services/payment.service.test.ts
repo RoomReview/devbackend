@@ -1,10 +1,16 @@
 import assert from 'node:assert';
 import { describe, it } from 'node:test';
-import { getSubscriptionMonthlyReportAllowance, subscriptionPlans } from '../config/subscription-plans.ts';
+import { getLegacySubscriptionPlanId, getSubscriptionMonthlyReportAllowance, subscriptionPlans } from '../config/subscription-plans.ts';
 import { getPaidInvoicePeriod } from './subscription-invoice.ts';
 import { getExpiringLegacyReportCredits } from './legacy-report-credits.ts';
 
 describe('subscription report allowances', () => {
+  it('recognises legacy plans by id or by the former seat limit', () => {
+    assert.equal(getLegacySubscriptionPlanId('individual', 0), 'individual');
+    assert.equal(getLegacySubscriptionPlanId(null, 5), 'small-team');
+    assert.equal(getLegacySubscriptionPlanId(null, 10), 'branch');
+    assert.equal(getLegacySubscriptionPlanId(null, 0), null);
+  });
   it('sets the amount, reports and total users for each plan', () => {
     assert.deepEqual(Object.values(subscriptionPlans).map(({ amount, monthlyReports, users }) =>
       [amount, monthlyReports, users]), [

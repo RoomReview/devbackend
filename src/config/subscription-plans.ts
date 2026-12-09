@@ -16,6 +16,12 @@ export type SubscriptionPlanId = keyof typeof subscriptionPlans;
 export const isSubscriptionPlanId = (value: string): value is SubscriptionPlanId =>
   Object.prototype.hasOwnProperty.call(subscriptionPlans, value);
 
+export const getLegacySubscriptionPlanId = (planId: string | null, seatLimit: number): SubscriptionPlanId | null => {
+  if (planId && isSubscriptionPlanId(planId)) return planId;
+  const legacyPlanId = Object.entries(legacyPlans).find(([, plan]) => plan.seats === seatLimit)?.[0];
+  return legacyPlanId && isSubscriptionPlanId(legacyPlanId) ? legacyPlanId : null;
+};
+
 export const getSubscriptionMonthlyReportAllowance = (
   planId: string | null,
   seatLimit: number,

@@ -71,7 +71,7 @@ interface CachedBlogPosts {
   };
 }
 
-const WORDPRESS_API = 'https://roomreview.co.uk/wp-json/wp/v2';
+const WORDPRESS_API = config.wordpressApiUrl;
 const BLOG_CACHE_TTL_MS = 5 * 60 * 1000;
 const blogPostsCache = new Map<
   string,

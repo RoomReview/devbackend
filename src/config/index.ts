@@ -75,6 +75,7 @@ export const config = {
     (nodeEnv === 'production'
       ? 'https://roomreview.co.uk'
       : (process.env.FRONTEND_URL ?? 'http://localhost:3000')),
+  wordpressApiUrl: (process.env.WORDPRESS_API_URL?.trim() || 'https://roomreview.co.uk/wp-json/wp/v2').replace(/\/+$/, ''),
   wordpressUsername: process.env.WORDPRESS_USERNAME ?? '',
   wordpressApplicationPassword:
     process.env.WORDPRESS_APPLICATION_PASSWORD ?? '',

@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import prisma from '@config/database';
 import config from '@config/index';
-import { getSubscriptionMonthlyReportAllowance } from '@/config/subscription-plans';
+import { getLegacySubscriptionPlanId, getSubscriptionMonthlyReportAllowance, subscriptionPlans } from '@/config/subscription-plans';
 import { getExpiringLegacyReportCredits, type CreditHistoryEntry } from '@/services/legacy-report-credits';
 import type { ScoreReportUpdateInput } from '@/generated/prisma/models';
 
@@ -84,8 +84,12 @@ export const saveBillingSubscription = async (data: {
       stripe_customer_id = EXCLUDED.stripe_customer_id,
       stripe_subscription_id = EXCLUDED.stripe_subscription_id,
       status = EXCLUDED.status,
-      plan_id = EXCLUDED.plan_id,
-      seat_limit = EXCLUDED.seat_limit,
+      plan_id = CASE WHEN billing_subscriptions.stripe_subscription_id = EXCLUDED.stripe_subscription_id
+        AND billing_subscriptions.cycle_allowance AND NOT EXCLUDED.cycle_allowance
+        THEN billing_subscriptions.plan_id ELSE EXCLUDED.plan_id END,
+      seat_limit = CASE WHEN billing_subscriptions.stripe_subscription_id = EXCLUDED.stripe_subscription_id
+        AND billing_subscriptions.cycle_allowance AND NOT EXCLUDED.cycle_allowance
+        THEN billing_subscriptions.seat_limit ELSE EXCLUDED.seat_limit END,
       cycle_allowance = EXCLUDED.cycle_allowance OR (
         billing_subscriptions.stripe_subscription_id = EXCLUDED.stripe_subscription_id
         AND billing_subscriptions.cycle_allowance
@@ -101,6 +105,7 @@ export const updateBillingSubscription = async (stripeSubscriptionId: string, da
   status: BillingStatus;
   planId?: string | null;
   seatLimit?: number;
+  cycleAllowance?: boolean;
   currentPeriodEnd?: Date | null;
   cancelAtPeriodEnd?: boolean;
 }) => {
@@ -108,8 +113,10 @@ export const updateBillingSubscription = async (stripeSubscriptionId: string, da
     UPDATE billing_subscriptions
     SET status = ${data.status}::"BillingSubscriptionStatus",
       current_period_end = COALESCE(${data.currentPeriodEnd ?? null}, current_period_end),
-      plan_id = COALESCE(${data.planId ?? null}, plan_id),
-      seat_limit = COALESCE(${data.seatLimit ?? null}, seat_limit),
+      plan_id = CASE WHEN cycle_allowance AND ${data.cycleAllowance ?? null}::boolean IS FALSE THEN plan_id
+        ELSE COALESCE(${data.planId ?? null}, plan_id) END,
+      seat_limit = CASE WHEN cycle_allowance AND ${data.cycleAllowance ?? null}::boolean IS FALSE THEN seat_limit
+        ELSE COALESCE(${data.seatLimit ?? null}, seat_limit) END,
       cancel_at_period_end = COALESCE(${data.cancelAtPeriodEnd ?? null}, cancel_at_period_end),
       updated_at = CURRENT_TIMESTAMP
     WHERE stripe_subscription_id = ${stripeSubscriptionId}
@@ -130,8 +137,8 @@ const lockCreditAccountSubscription = async (
   subscriptionId: string,
 ) => {
   await tx.$queryRaw`SELECT user_id FROM users WHERE user_id = ${userId}::uuid FOR NO KEY UPDATE`;
-  const subscriptions = await tx.$queryRaw<Array<{ cycleAllowance: boolean }>>`
-    SELECT cycle_allowance AS "cycleAllowance"
+  const subscriptions = await tx.$queryRaw<Array<{ cycleAllowance: boolean; planId: string | null; seatLimit: number }>>`
+    SELECT cycle_allowance AS "cycleAllowance", plan_id AS "planId", seat_limit AS "seatLimit"
     FROM billing_subscriptions
     WHERE user_id = ${userId}::uuid AND stripe_subscription_id = ${subscriptionId}
     FOR UPDATE
@@ -261,8 +268,12 @@ export const grantSubscriptionPeriod = (data: {
 
   if (!subscription.cycleAllowance) {
     await expireLegacySubscriptionBalance(tx, data.userId);
+    const planId = getLegacySubscriptionPlanId(subscription.planId, subscription.seatLimit);
+    const seatLimit = planId ? subscriptionPlans[planId].users - 1 : subscription.seatLimit;
     await tx.$executeRaw`
-      UPDATE billing_subscriptions SET cycle_allowance = true, updated_at = CURRENT_TIMESTAMP
+      UPDATE billing_subscriptions
+      SET cycle_allowance = true, plan_id = COALESCE(${planId}, plan_id), seat_limit = ${seatLimit},
+        updated_at = CURRENT_TIMESTAMP
       WHERE stripe_subscription_id = ${data.subscriptionId}
     `;
   }

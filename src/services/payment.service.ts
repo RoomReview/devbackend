@@ -51,10 +51,13 @@ type StripeSubscription = {
   customer?: string | null;
   metadata?: Record<string, string>;
   current_period_end?: number;
+  items?: { data: Array<{ current_period_end?: number }> };
   cancel_at_period_end?: boolean;
 };
 
 const toDate = (value?: number) => value ? new Date(value * 1000) : null;
+const subscriptionPeriodEnd = (subscription: StripeSubscription) =>
+  toDate(subscription.current_period_end ?? subscription.items?.data[0]?.current_period_end);
 const mapSubscriptionStatus = (status: string) => {
   if (status === 'active') return 'ACTIVE' as const;
   if (status === 'past_due') return 'PAST_DUE' as const;
@@ -339,7 +342,7 @@ const processWebhookEvent = async (event: { id: string; type: string; data: { ob
     await updateBillingSubscription(subscription.id, {
       status: mapSubscriptionStatus(subscription.status),
       ...subscriptionPlanMetadata(subscription.metadata),
-      currentPeriodEnd: toDate(subscription.current_period_end),
+      currentPeriodEnd: subscriptionPeriodEnd(subscription),
       cancelAtPeriodEnd: Boolean(subscription.cancel_at_period_end),
     });
     logger.info(logContext, 'Stripe subscription status updated', { eventId: event.id, subscriptionId: subscription.id, status: subscription.status });
@@ -376,7 +379,7 @@ const processWebhookEvent = async (event: { id: string; type: string; data: { ob
         stripeSubscriptionId: stripeSubscription.id,
         status: mapSubscriptionStatus(stripeSubscription.status),
         ...subscriptionPlanMetadata(stripeSubscription.metadata),
-        currentPeriodEnd: toDate(stripeSubscription.current_period_end),
+        currentPeriodEnd: subscriptionPeriodEnd(stripeSubscription),
         cancelAtPeriodEnd: Boolean(stripeSubscription.cancel_at_period_end),
       });
     } else if (stripeSubscription && !subscription.cycleAllowance && !subscription.planId) {
@@ -396,7 +399,7 @@ const processWebhookEvent = async (event: { id: string; type: string; data: { ob
         if (stripeSubscription) {
           await updateBillingSubscription(subscriptionId, {
             status: mapSubscriptionStatus(stripeSubscription.status),
-            currentPeriodEnd: toDate(stripeSubscription.current_period_end),
+            currentPeriodEnd: subscriptionPeriodEnd(stripeSubscription),
             cancelAtPeriodEnd: Boolean(stripeSubscription.cancel_at_period_end),
           });
         }
@@ -472,7 +475,7 @@ const processWebhookEvent = async (event: { id: string; type: string; data: { ob
       stripeSubscriptionId: session.subscription,
       status: mapSubscriptionStatus(stripeSubscription.status),
       ...subscriptionPlanMetadata(stripeSubscription.metadata),
-      currentPeriodEnd: toDate(stripeSubscription.current_period_end),
+      currentPeriodEnd: subscriptionPeriodEnd(stripeSubscription),
       cancelAtPeriodEnd: Boolean(stripeSubscription.cancel_at_period_end),
     });
     logger.info(logContext, 'Stripe subscription checkout completed', { eventId: event.id, sessionId: session.id, subscriptionId: session.subscription });
@@ -486,6 +489,9 @@ const processWebhookEvent = async (event: { id: string; type: string; data: { ob
     throw new ValidationError({ message: 'Payment does not match the postcode report price', code: 'VALIDATION_ERROR' });
   }
   const order = await markOrderPaid(session.id, session.payment_intent ?? null);
+  if (!order && session.metadata?.purchaseType === 'postcode-report') {
+    throw new InternalServerError({ message: 'Paid postcode report order could not be matched', code: 'INTERNAL_SERVER_ERROR' });
+  }
   if (order) await enqueueScoreReportGeneration(order.scoreReportId);
   logger.info(logContext, 'Stripe report checkout completed', { eventId: event.id, sessionId: session.id, orderId: order?.orderId, handled: Boolean(order) });
   return { handled: Boolean(order) };
