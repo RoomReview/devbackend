@@ -4,6 +4,37 @@ Use the running environment from the [QA setup runbook](QA_RUNBOOK.md). Mark eac
 
 ## 2. End-to-end scenarios
 
+### Test links and credentials
+
+| Area | Open |
+| --- | --- |
+| Search and reports | [Homepage](http://localhost:3000/), [Camden](http://localhost:3000/borough/camden), [NW1 6XE](http://localhost:3000/postcode/nw1-6xe), [NW1 2DB](http://localhost:3000/postcode/nw1-2db), [Generate a Report](http://localhost:3000/report) |
+| Billing | [Pricing](http://localhost:3000/pricing), [£4.50 report form](http://localhost:3000/report?purchase=one-off#form), [Account](http://localhost:3000/account), [Admin](http://localhost:3000/admin) |
+| Articles | [Blog](http://localhost:3000/blog), [Classic WordPress fixture](http://localhost:3000/blog/qa-wordpress-article), [Gutenberg fixture](http://localhost:3000/blog/qa-wordpress-blocks) |
+| Sign-in | [Login](http://localhost:3000/login) |
+
+These are the accounts for the prepared local run `01`. If you seeded a new run, replace `01` with its run number. Use the shared password from `%LOCALAPPDATA%\RoomReview\qa-prep\test-account-password.txt` for the prepared run, or the password you entered during setup for a run you seeded yourself.
+
+| Use | Email |
+| --- | --- |
+| Individual Agent | `qa-individual-01@example.test` |
+| Professional Agent | `qa-professional-01@example.test` |
+| Small Team | `qa-small-team-01@example.test` |
+| Branch | `qa-branch-01@example.test` |
+| Eligible promo account | `qa-promo-01@example.test` |
+| One-off buyer and ineligible promo check | `qa-buyer-01@example.test` |
+| Team invitation recipient | `qa-member-01@example.test` |
+| Article editor and bonus credit admin | `roomrevievsuperpuperadmin@roomreview.co.uk` |
+
+| Stripe Sandbox input | Value |
+| --- | --- |
+| Successful payment | `4242 4242 4242 4242` |
+| Declined payment | `4000 0000 0000 0002` |
+| Expiry and CVC | `12/34` and `123` |
+| First-payment promo code | `ROOMREVIEW-QA50` |
+
+Use a private window or a separate browser profile when switching accounts. For the team invitation, open the latest matching message in `%TEMP%\roomreview-qa-mail-capture.ndjson` and use its link in the member's browser profile.
+
 ### 01 · Plans, allowances and the £4.50 report
 
 | Plan | Monthly price | Reports per cycle | Total users | Seats excluding the owner |
