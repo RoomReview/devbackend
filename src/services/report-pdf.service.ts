@@ -56,7 +56,7 @@ const printStyles = `
 const pdfAttributionSlot = '<span class="buyer-report-pdf-attribution"></span>';
 const pdfAttributionLink = '<a href="https://roomreview.co.uk" style="color: inherit; text-decoration: underline;">Powered by RoomReview</a>';
 
-export const renderAreaReportPdf = async (report: AreaReportPdfRequest): Promise<Buffer> => {
+export const renderAreaReportPdf = async (report: Omit<AreaReportPdfRequest, 'postcode'> | AreaReportPdfRequest): Promise<Buffer> => {
   const htmlWithoutClientAttribution = report.html.replace(
     /<a\b(?=[^>]*\bhref=["']https:\/\/roomreview\.co\.uk\/?["'])[^>]*>\s*Powered by RoomReview\s*<\/a>/gi,
     '',
