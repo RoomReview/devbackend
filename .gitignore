@@ -9,6 +9,9 @@ dist
 .tsbuildinfo
 .idea/
 
+# Local RoomReview documentation, QA and demo notes
+/docs/room-review/
+
 # Local debugging output and generated owner reports
 /other-headers.txt
 /other-response.txt
