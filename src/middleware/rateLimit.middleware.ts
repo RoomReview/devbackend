@@ -7,7 +7,7 @@ const maxBuckets = 20_000;
 let requestCount = 0;
 
 const respondRateLimited = (res: Response, retryAfterMs: number): void => {
-  res.setHeader('Retry After', Math.max(1, Math.ceil(retryAfterMs / 1000)));
+  res.setHeader('Retry-After', Math.max(1, Math.ceil(retryAfterMs / 1000)));
   res.status(429).json({ success: false, statusCode: 429, error: 'Too many requests. Please try again later.' });
 };
 
