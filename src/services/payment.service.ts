@@ -237,6 +237,17 @@ export const ensureSubscriptionSeatLimit = async (userId: string) => {
   return findBillingSubscriptionByStripeId(subscription.stripeSubscriptionId);
 };
 
+const assertSubscriptionPromoCode = (enteredCode: string, eligible: boolean) => {
+  if (!enteredCode || !eligible || enteredCode.toUpperCase() !== config.stripeFirstMonthPromoCode.toUpperCase()) {
+    throw new ValidationError({ message: 'This promotion code is invalid or unavailable for your account', code: 'VALIDATION_ERROR' });
+  }
+};
+
+export const validateSubscriptionPromoCode = async (userId: string, promoCode: string) => {
+  const billing = await getBillingStatus(userId);
+  assertSubscriptionPromoCode(promoCode.trim(), billing.earlyAccessDiscountEligible);
+};
+
 export const createSubscriptionCheckout = async (userId: string, planId?: string, promoCode?: string) => {
   const resolvedPlanId = planId ?? 'individual';
   if (!isSubscriptionPlanId(resolvedPlanId)) {
@@ -249,9 +260,8 @@ export const createSubscriptionCheckout = async (userId: string, planId?: string
     return { checkoutUrl: null, subscription: billing.subscription };
   }
   const enteredCode = promoCode?.trim();
-  if (enteredCode && (!billing.earlyAccessDiscountEligible || !config.stripeFirstMonthPromoCode
-    || enteredCode.toUpperCase() !== config.stripeFirstMonthPromoCode.toUpperCase())) {
-    throw new ValidationError({ message: 'This promotion code is invalid or unavailable for your account', code: 'VALIDATION_ERROR' });
+  if (enteredCode) {
+    assertSubscriptionPromoCode(enteredCode, billing.earlyAccessDiscountEligible);
   }
   const earlyAccessCoupon = enteredCode
     ? await getOrCreateEarlyAccessCoupon(userId)

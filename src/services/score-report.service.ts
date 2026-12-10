@@ -16,6 +16,7 @@ import logger, { LogContext } from '@/utils/logger';
 import { EntityNotFoundError, ValidationError } from '@/utils/custom-error';
 import { ScoreStatus, type CreateScoreRequestDto, type ScorePreviewDto } from '@/dto/score.dto';
 import { completeGeneratedReport } from '@/repositories/billing.repository';
+import { renderBoroughReportPdf } from '@/services/borough-report-pdf.service';
 
 const logContext: LogContext = {
   service: 'ScoreReportService',
@@ -686,17 +687,12 @@ export const generateBoroughReportPdf = async (boroughId: string) => {
     throw new EntityNotFoundError({ message: 'Borough not found', code: 'ENTITY_NOT_FOUND' });
   }
   const result = calculateMetrics((borough.metrics ?? {}) as Record<string, unknown>);
-  const lines: PdfTextLine[] = [
-    { text: `RoomReview Borough Report: ${borough.name}`, kind: 'title' },
-    ...(borough.description ? [{ text: borough.description, kind: 'body' as const }] : []),
-    { text: 'RoomReview Score', kind: 'section' },
-    { text: result.score === null ? 'Score unavailable' : `${result.score}/100`, kind: 'body' },
-    { text: 'The borough score weights available measures of safety, affordability, amenities, health and education.', kind: 'muted' },
-  ];
-  for (const [category, score] of Object.entries(result.breakdown)) {
-    lines.push({ text: `${formatPdfLabel(category)}: ${score}/100`, kind: 'body' });
-  }
-  return renderTextPdf(lines);
+  return renderBoroughReportPdf({
+    name: borough.name,
+    description: borough.description,
+    score: result.score,
+    breakdown: result.breakdown,
+  });
 };
 
 export const _getScoreReportWorkerRetryDelayMsForTest = getScoreReportWorkerRetryDelayMs;

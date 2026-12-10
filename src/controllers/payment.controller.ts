@@ -44,6 +44,12 @@ export const createSubscriptionCheckout = async (req: AuthenticatedRequest, res:
   res.status(200).json(response);
 };
 
+export const validateSubscriptionPromoCode = async (req: AuthenticatedRequest, res: Response): Promise<void> => {
+  await paymentService.validateSubscriptionPromoCode(req.user!.userId, req.body.promoCode);
+  const response: ApiResponse<{ valid: true }> = { success: true, statusCode: 200, data: { valid: true } };
+  res.status(200).json(response);
+};
+
 export const getBilling = async (req: AuthenticatedRequest, res: Response): Promise<void> => {
   const data = await paymentService.getBilling(req.user!.userId);
   const response: ApiResponse<typeof data> = { success: true, statusCode: 200, data, message: 'Billing status fetched successfully' };
