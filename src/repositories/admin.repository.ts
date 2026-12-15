@@ -22,6 +22,7 @@ export interface AdminUser {
   subscription: {
     status: string;
     cancelAtPeriodEnd: boolean;
+    cancelAt: Date | null;
   } | null;
 }
 
@@ -97,7 +98,8 @@ export const getAdminUsers = async (): Promise<AdminUser[]> => {
       u.email, u.is_active AS "isActive",
       CASE WHEN bs.billing_subscription_id IS NULL THEN NULL ELSE json_build_object(
         'status', bs.status::text,
-        'cancelAtPeriodEnd', bs.cancel_at_period_end
+        'cancelAtPeriodEnd', bs.cancel_at_period_end,
+        'cancelAt', bs.cancel_at
       ) END AS subscription
     FROM users u
     LEFT JOIN billing_subscriptions bs ON bs.user_id = u.user_id

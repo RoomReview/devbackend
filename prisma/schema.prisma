@@ -43,6 +43,8 @@ model User {
   reportOrders                ReportOrder[]
   reviewRewardGrants         ReviewRewardGrant[]
   billingSubscription        BillingSubscription?
+  subscriptionPromoRedemption SubscriptionPromoRedemption?
+  subscriptionCheckoutAttempt SubscriptionCheckoutAttempt?
   trialStartedAt             DateTime?            @map("trial_started_at")
   trialEndsAt                DateTime?            @map("trial_ends_at")
   earlyAccessDiscountEligible Boolean              @default(false) @map("early_access_discount_eligible")
@@ -349,11 +351,58 @@ model BillingSubscription {
   seatLimit             Int                       @default(0) @map("seat_limit")
   currentPeriodEnd      DateTime?                 @map("current_period_end")
   cancelAtPeriodEnd     Boolean                   @default(false) @map("cancel_at_period_end")
+  pausedAt              DateTime?                 @map("paused_at")
+  cancelAt              DateTime?                 @map("cancel_at")
+  endedAt               DateTime?                 @map("ended_at")
   createdAt             DateTime                  @default(now()) @map("created_at")
   updatedAt             DateTime                  @updatedAt @map("updated_at")
   user                  User                      @relation(fields: [userId], references: [userId], onDelete: Cascade)
 
   @@map("billing_subscriptions")
+}
+
+model SubscriptionPromoCode {
+  promoCodeId    String                        @id @default(uuid(7)) @map("promo_code_id") @db.Uuid
+  code           String                        @unique @map("code")
+  percentOff     Int                           @map("percent_off")
+  eligibleEmails String[]                      @default([]) @map("eligible_emails")
+  active         Boolean                       @default(true) @map("active")
+  imported       Boolean                       @default(false) @map("imported")
+  createdAt      DateTime                      @default(now()) @map("created_at")
+  updatedAt      DateTime                      @updatedAt @map("updated_at")
+  redemptions    SubscriptionPromoRedemption[]
+  attempts       SubscriptionCheckoutAttempt[]
+
+  @@map("subscription_promo_codes")
+}
+
+model SubscriptionPromoRedemption {
+  promoRedemptionId    String                @id @default(uuid(7)) @map("promo_redemption_id") @db.Uuid
+  userId               String                @unique @map("user_id") @db.Uuid
+  promoCodeId          String                @map("promo_code_id") @db.Uuid
+  stripeSubscriptionId String                @unique @map("stripe_subscription_id")
+  createdAt            DateTime              @default(now()) @map("created_at")
+  updatedAt            DateTime              @updatedAt @map("updated_at")
+  user                 User                  @relation(fields: [userId], references: [userId], onDelete: Cascade, onUpdate: NoAction)
+  promoCode            SubscriptionPromoCode @relation(fields: [promoCodeId], references: [promoCodeId], onDelete: NoAction, onUpdate: NoAction)
+
+  @@index([promoCodeId])
+  @@map("subscription_promo_redemptions")
+}
+
+model SubscriptionCheckoutAttempt {
+  checkoutAttemptId String                 @id @default(uuid(7)) @map("checkout_attempt_id") @db.Uuid
+  userId            String                 @unique @map("user_id") @db.Uuid
+  planId            String                 @map("plan_id")
+  promoCodeId       String?                @map("promo_code_id") @db.Uuid
+  stripeSessionId   String?                @unique @map("stripe_session_id")
+  expiresAt         DateTime               @map("expires_at")
+  createdAt         DateTime               @default(now()) @map("created_at")
+  updatedAt         DateTime               @updatedAt @map("updated_at")
+  user              User                   @relation(fields: [userId], references: [userId], onDelete: Cascade, onUpdate: NoAction)
+  promoCode         SubscriptionPromoCode? @relation(fields: [promoCodeId], references: [promoCodeId], onDelete: NoAction, onUpdate: NoAction)
+
+  @@map("subscription_checkout_attempts")
 }
 
 model ai_interactions {

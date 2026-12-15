@@ -5,13 +5,13 @@ import {
   _calculateLocationScoresForTest,
   _calculateMetricsScoreForTest,
   _getScoreReportWorkerRetryDelayMsForTest,
-} from '../services/score-report.service';
+} from './score-report.service.ts';
 
 const boroughMetrics = {
   score: 75,
   crimeScore: 10,
   affordabilityScore: 20,
-  transportScore: 8,
+  transportScore: 80,
   amenitiesScore: 7,
   healthScore: 70,
   educationScore: 8,
@@ -31,11 +31,12 @@ describe('score-report.service (pure functions)', () => {
     assert.deepStrictEqual(breakdown, {
       safety: 90,
       affordability: 80,
+      transport: 80,
       amenities: 70,
       health: 70,
       education: 80,
     });
-    assert.strictEqual(score, 78);
+    assert.strictEqual(score, 79);
   });
 
   it('should reuse borough metrics when scoring a postcode', () => {
@@ -87,9 +88,9 @@ describe('score-report.service (pure functions)', () => {
     });
   });
 
-  it('does not calculate a transport score from an explicit but unverified score field', () => {
+  it('includes the recorded transport score', () => {
     const { breakdown } = _calculateMetricsScoreForTest({ transportScore: 73 });
-    assert.deepStrictEqual(breakdown, {});
+    assert.deepStrictEqual(breakdown, { transport: 73 });
   });
 
   it('should build a non-empty PDF buffer from a synthetic report', () => {

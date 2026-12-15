@@ -23,6 +23,9 @@ export const auditAdminAction = async (
     ? requestedResourceId[0] ?? null
     : requestedResourceId ?? null;
   const details: Record<string, string | boolean> = {};
+  if (req.params.kind === 'borough' || req.params.kind === 'postcode') {
+    details.locationType = req.params.kind;
+  }
   if (req.body?.status === 'APPROVED' || req.body?.status === 'REJECTED') {
     details.reviewStatus = req.body.status;
   }

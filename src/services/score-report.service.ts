@@ -1,6 +1,7 @@
 import {
   createScoreReport,
   findScoreReportById,
+  findBoroughDownloadReport,
   updateScoreReport,
   requeueFailedScoreReport,
   deleteScoreReport,
@@ -10,13 +11,17 @@ import {
   listScoreReportsForUser as listScoreReportsForUserRepository,
   softDeleteScoreReportForUser,
 } from '@/repositories/score-report.repository';
+import prisma from '@config/database';
 import { findBoroughById } from '@/repositories/borough.repository';
 import { findPostcodeById } from '@/repositories/postcode.repository';
 import logger, { LogContext } from '@/utils/logger';
 import { EntityNotFoundError, ValidationError } from '@/utils/custom-error';
 import { ScoreStatus, type CreateScoreRequestDto, type ScorePreviewDto } from '@/dto/score.dto';
 import { completeGeneratedReport } from '@/repositories/billing.repository';
+import { findReportOrderForReport } from '@/repositories/report-order.repository';
+import type { BoroughReportRequestDto } from '@/dto/borough.dto';
 import { renderBoroughReportPdf } from '@/services/borough-report-pdf.service';
+import { legacyScoreNote, scoreMethodology, scoreWeightText } from '@config/score-methodology';
 
 const logContext: LogContext = {
   service: 'ScoreReportService',
@@ -29,37 +34,38 @@ const scoreCategories = [
     keys: ['crimeScore', 'crimeIndex', 'crimeRate'],
     max: 100,
     invert: true,
-    weight: 0.2,
   },
   {
     name: 'affordability',
     keys: ['affordabilityScore', 'costOfLiving', 'medianRent', 'medianPrice'],
     max: 100,
     invert: true,
-    weight: 0.2,
+  },
+  {
+    name: 'transport',
+    keys: ['transportScore'],
+    max: 100,
+    invert: false,
   },
   {
     name: 'amenities',
     keys: ['amenitiesScore', 'walkScore', 'leisureScore'],
     max: 10,
     invert: false,
-    weight: 0.16,
   },
   {
     name: 'health',
     keys: ['healthScore', 'airQuality', 'greenSpace'],
     max: 100,
     invert: false,
-    weight: 0.13,
   },
   {
     name: 'education',
     keys: ['educationScore', 'schoolScore'],
     max: 10,
     invert: false,
-    weight: 0.13,
   },
-];
+] as const;
 
 const normalizeMetric = (value: unknown, max = 100, invert = false): number => {
   const numeric = typeof value === 'number' ? value : Number(value);
@@ -68,7 +74,7 @@ const normalizeMetric = (value: unknown, max = 100, invert = false): number => {
   return invert ? 1 - normalized : normalized;
 };
 
-const getMetricValue = (metrics: Record<string, unknown>, keys: string[]): number | undefined => {
+const getMetricValue = (metrics: Record<string, unknown>, keys: readonly string[]): number | undefined => {
   for (const key of keys) {
     const value = metrics[key];
     if (typeof value === 'number' && !Number.isNaN(value)) {
@@ -108,27 +114,35 @@ const calculateMetricsScore = (metrics: Record<string, unknown>): { score: numbe
   const breakdown: Record<string, number> = {};
   let weightedSum = 0;
   let totalWeight = 0;
+  const rawTransport = metrics.transportScore;
+  const transportScore = typeof rawTransport === 'number'
+    || (typeof rawTransport === 'string' && /^\d+(?:\.\d+)?$/.test(rawTransport.trim()))
+    ? Number(rawTransport)
+    : NaN;
+  const overrides = metrics.scoreOverrides as Record<string, unknown> | undefined;
 
   for (const category of scoreCategories) {
-    const metricValue = getMetricValue(metrics, category.keys);
-    if (metricValue === undefined) continue;
+    const override = overrides?.[category.name];
+    const metricValue = category.name === 'transport'
+      ? transportScore
+      : getMetricValue(metrics, category.keys);
+    const hasSourceScore = metricValue !== undefined
+      && (category.name !== 'transport' || (metricValue >= 0 && metricValue <= 100));
+    const normalized = typeof override === 'number' && override >= 0 && override <= 100
+      ? override
+      : hasSourceScore ? normalizeMetric(metricValue, category.max, category.invert) * 100 : undefined;
+    if (normalized === undefined) continue;
 
-    const normalized = normalizeMetric(metricValue, category.max, category.invert) * 100;
     breakdown[category.name] = Math.round(normalized);
-    weightedSum += normalized * category.weight;
-    totalWeight += category.weight;
+    const weight = scoreMethodology.weights[category.name];
+    weightedSum += normalized * weight;
+    totalWeight += weight;
   }
 
+  if (totalWeight > 0) return { score: Math.round(weightedSum / totalWeight), breakdown };
   const baselineMetric = getMetricValue(metrics, ['score', 'quality']);
-  if (totalWeight === 0 && baselineMetric === undefined) {
-    return { score: null, breakdown };
-  }
-
-  const baseline = baselineMetric === undefined ? null : normalizeMetric(baselineMetric, 100, false) * 100;
-  const combined = totalWeight > 0 ? weightedSum / totalWeight : baseline!;
-  const score = baseline === null ? Math.round(combined) : Math.round((baseline * 0.12) + (combined * 0.88));
-
-  return { score: Math.max(0, Math.min(100, score)), breakdown };
+  const score = baselineMetric === undefined ? null : Math.round(normalizeMetric(baselineMetric) * 100);
+  return { score, breakdown };
 };
 
 const combineScores = (boroughScore: number | null, postcodeScore: number | null): number | null => {
@@ -156,6 +170,7 @@ const buildReportPayload = (
     overallScore: combineScores(boroughScore, postcodeScore),
   },
   scoreBreakdown,
+  scoreMethodology,
   createdAt: new Date().toISOString(),
 });
 
@@ -259,7 +274,14 @@ const buildPdfBuffer = (
   lines.push({ text: `Overall score: ${report.overallScore ?? reportScores.overallScore ?? 'N/A'}`, kind: 'body' });
   lines.push({ text: `Borough score: ${report.boroughScore ?? reportScores.boroughScore ?? 'N/A'}`, kind: 'body' });
   lines.push({ text: `Postcode score: ${report.postcodeScore ?? reportScores.postcodeScore ?? 'N/A'}`, kind: 'body' });
-  lines.push({ text: 'Available safety, affordability, amenities, health and education measures are weighted. When both location scores are available, the total combines 55% borough and 45% postcode.', kind: 'muted' });
+  lines.push({ text: 'Score methodology', kind: 'section' });
+  const methodology = reportData.scoreMethodology as { version?: number } | undefined;
+  const methodologyNotes = methodology?.version === scoreMethodology.version
+    ? [scoreWeightText, ...scoreMethodology.notes]
+    : [legacyScoreNote];
+  for (const text of [...methodologyNotes, scoreMethodology.combinedScoreNote]) {
+    lines.push({ text, kind: 'muted' });
+  }
 
   const scoreBreakdown = report.scoreBreakdown ?? reportData.scoreBreakdown;
   if (scoreBreakdown && typeof scoreBreakdown === 'object') {
@@ -272,7 +294,7 @@ const buildPdfBuffer = (
     lines.push({ text: reportData.summary, kind: 'body' });
   }
 
-  const omittedReportDataKeys = new Set(['borough', 'postcode', 'scores', 'scoreBreakdown', 'summary', 'createdAt', 'purchaseRequired']);
+  const omittedReportDataKeys = new Set(['borough', 'postcode', 'scores', 'scoreBreakdown', 'scoreMethodology', 'summary', 'createdAt', 'purchaseRequired']);
   const additionalData = Object.fromEntries(Object.entries(reportData).filter(([key]) =>
     !omittedReportDataKeys.has(key) && !isPoliticalReportField(key)));
   if (Object.keys(additionalData).length) {
@@ -354,7 +376,7 @@ const renderTextPdf = (lines: PdfTextLine[]): Buffer => {
   ]);
 };
 
-const calculateMetrics = (metrics: Record<string, unknown> = {}) => {
+export const calculateMetrics = (metrics: Record<string, unknown> = {}) => {
   const { score, breakdown } = calculateMetricsScore(withDerivedScoreMetrics(metrics));
   return { score, breakdown };
 };
@@ -377,6 +399,62 @@ const calculateLocationScores = (
 export const _calculateMetricsScoreForTest = (metrics: Record<string, unknown>) => calculateMetricsScore(withDerivedScoreMetrics(metrics));
 export const _calculateLocationScoresForTest = calculateLocationScores;
 export const _buildPdfBufferForTest = buildPdfBuffer;
+
+export const prepareBoroughDownloadReport = async (
+  boroughId: string,
+  userId: string,
+  payment: BoroughReportRequestDto['payment'],
+) => {
+  const borough = await findBoroughById(boroughId);
+  if (!borough) {
+    throw new EntityNotFoundError({ message: 'Borough not found', code: 'ENTITY_NOT_FOUND' });
+  }
+
+  return prisma.$transaction(async (tx) => {
+    // Keep report creation and allowance consumption together across concurrent requests for the same borough.
+    await tx.$queryRaw`
+      SELECT true AS locked
+      FROM pg_advisory_xact_lock(hashtextextended(${`borough-report:${userId}:${boroughId}`}, 0))
+    `;
+    const existing = await findBoroughDownloadReport(userId, boroughId, tx);
+    if (existing) {
+      if (payment === 'allowance' && existing.status !== ScoreStatus.READY) {
+        const order = await findReportOrderForReport(existing.scoreReportId, userId, tx);
+        if (order?.status !== 'PAID') {
+          throw new ValidationError({
+            message: 'A purchase was started for this borough report. Choose Buy for £4.50 to continue it.',
+            code: 'VALIDATION_ERROR',
+          });
+        }
+      }
+      if (existing.deletedAt) {
+        await tx.scoreReport.update({ where: { scoreReportId: existing.scoreReportId }, data: { deletedAt: null } });
+      }
+      return existing;
+    }
+
+    const { score, breakdown } = calculateMetrics((borough.metrics ?? {}) as Record<string, unknown>);
+    const reportData = { reportType: 'borough', boroughName: borough.name, scoreMethodology, purchaseRequired: payment === 'purchase' };
+    const report = await tx.scoreReport.create({
+      data: {
+        userId,
+        boroughId,
+        name: `Borough report for ${borough.name}`,
+        description: borough.description,
+        overallScore: score,
+        boroughScore: score,
+        scoreBreakdown: { borough: breakdown },
+        reportData,
+      },
+    });
+    if (payment === 'purchase') return report;
+    const coveredByAllowance = await completeGeneratedReport(userId, report.scoreReportId, { status: ScoreStatus.READY }, tx);
+    if (!coveredByAllowance) {
+      throw new ValidationError({ message: 'You have no reports left in your allowance.', code: 'VALIDATION_ERROR' });
+    }
+    return { ...report, status: ScoreStatus.READY };
+  });
+};
 
 export const createScoreReportRequest = async (data: CreateScoreRequestDto, userId: string) => {
   if (!data.boroughId && !data.postcodeId) {
@@ -404,6 +482,9 @@ export const createScoreReportRequest = async (data: CreateScoreRequestDto, user
 
   if (data.purchase && (!data.postcodeId || !data.reportData)) {
     throw new ValidationError({ message: 'A postcode report is required for checkout', code: 'VALIDATION_ERROR' });
+  }
+  if (data.reportData?.reportType === 'borough') {
+    throw new ValidationError({ message: 'Use the borough download to request a borough report', code: 'VALIDATION_ERROR' });
   }
   const reportData: Record<string, unknown> | undefined = data.reportData
     && { ...data.reportData, purchaseRequired: data.purchase === true };
@@ -464,6 +545,7 @@ export const listScoreReportsForUser = async (userId: string, requestedPage = 1,
       return {
         ...report,
         hasFullReport: reportType === 'buyer' || reportType === 'investor',
+        ...(reportType === 'borough' ? { reportType } : {}),
         order: reportOrders[0] ?? null,
       };
     }),
@@ -511,6 +593,16 @@ export const calculatePostcodeScore = async (postcodeId: string) => {
 
 const generateScoreReportNow = async (id: string) => {
   const report = await getScoreReportById(id);
+  const storedData = report.reportData as Record<string, unknown> | null;
+  if (storedData?.reportType === 'borough'
+    || (storedData?.purchaseRequired === true && report.overallScore !== null
+      && (storedData.reportType === 'buyer' || storedData.reportType === 'investor'))) {
+    const ownerId = await findScoreReportOwner(id);
+    if (!ownerId || !await completeGeneratedReport(ownerId, id, { status: ScoreStatus.READY, failureReason: null })) {
+      throw new ValidationError({ message: 'A report credit or paid order is required to generate a report', code: 'VALIDATION_ERROR' });
+    }
+    return;
+  }
   const postcode = report.postcodeId ? await findPostcodeById(report.postcodeId) : null;
   const boroughId = report.boroughId ?? (postcode as any)?.boroughId;
   const borough = boroughId ? await findBoroughById(boroughId) : null;
@@ -526,8 +618,7 @@ const generateScoreReportNow = async (id: string) => {
   const boroughScore = boroughResult.score;
   const postcodeScore = postcodeResult.score;
 
-  const storedData = report.reportData as Record<string, unknown> | null;
-  const reportData = storedData?.purchaseRequired === true ? storedData : buildReportPayload(
+  const reportData = storedData?.purchaseRequired === true ? { ...storedData, scoreMethodology } : buildReportPayload(
     report,
     borough?.name ?? null,
     (postcode as any)?.code ?? null,
@@ -657,6 +748,7 @@ export const previewScoreReport = async (data: ScorePreviewDto) => {
     borough: (borough as any)?.name,
     postcode: (postcode as any)?.code,
     overallScore,
+    scoreMethodology,
     boroughScore: boroughResult.score,
     postcodeScore: postcodeResult.score,
     scoreBreakdown: {
@@ -678,21 +770,18 @@ export const generateScoreReportPdf = async (id: string, preparedForName = '') =
       code: 'VALIDATION_ERROR',
     });
   }
-  return buildPdfBuffer(report, preparedForName);
-};
-
-export const generateBoroughReportPdf = async (boroughId: string) => {
-  const borough = await findBoroughById(boroughId);
-  if (!borough) {
-    throw new EntityNotFoundError({ message: 'Borough not found', code: 'ENTITY_NOT_FOUND' });
+  const reportData = report.reportData as Record<string, unknown> | null;
+  if (reportData?.reportType === 'borough') {
+    const breakdown = report.scoreBreakdown as { borough: Record<string, number> } | null;
+    return renderBoroughReportPdf({
+      name: String(reportData.boroughName),
+      description: report.description,
+      score: report.boroughScore,
+      breakdown: breakdown?.borough ?? {},
+      methodologyVersion: (reportData.scoreMethodology as { version?: number } | undefined)?.version,
+    });
   }
-  const result = calculateMetrics((borough.metrics ?? {}) as Record<string, unknown>);
-  return renderBoroughReportPdf({
-    name: borough.name,
-    description: borough.description,
-    score: result.score,
-    breakdown: result.breakdown,
-  });
+  return buildPdfBuffer(report, preparedForName);
 };
 
 export const _getScoreReportWorkerRetryDelayMsForTest = getScoreReportWorkerRetryDelayMs;

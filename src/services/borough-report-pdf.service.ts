@@ -1,8 +1,10 @@
 import { renderAreaReportPdf } from '@/services/report-pdf.service';
+import { legacyScoreNote, scoreMethodology } from '@config/score-methodology';
 
 const categories = [
   { key: 'safety', label: 'Crime/Safety', color: '#EF4444' },
   { key: 'affordability', label: 'Affordability', color: '#3B82F6' },
+  { key: 'transport', label: 'Transport', color: '#D97706' },
   { key: 'amenities', label: 'Amenities', color: '#10B981' },
   { key: 'health', label: 'Health', color: '#6366F1' },
   { key: 'education', label: 'Education', color: '#8B5CF6' },
@@ -47,15 +49,19 @@ interface BoroughReportSummary {
   description: string | null;
   score: number | null;
   breakdown: Record<string, number>;
+  methodologyVersion?: number;
 }
 
-export const renderBoroughReportPdf = ({ name, description, score, breakdown }: BoroughReportSummary) => {
+export const renderBoroughReportPdf = ({ name, description, score, breakdown, methodologyVersion }: BoroughReportSummary) => {
   const summary = description?.trim() ?? '';
   const excerpt = summary.length > 520 ? `${summary.slice(0, 520).replace(/\s+\S*$/, '')}…` : summary;
-  const rows = categories.map(({ key, label, color }) => {
+  const currentMethodology = methodologyVersion === scoreMethodology.version;
+  const rows = categories.filter(({ key }) => currentMethodology || key !== 'transport').map(({ key, label, color }) => {
     const value = breakdown[key];
-    return `<li><span class="borough-report-dot" style="background:${color}"></span><span>${label}</span><strong>${value == null ? 'No data' : `${value}/100`}</strong></li>`;
+    const weight = currentMethodology ? ` (${scoreMethodology.weights[key]}%)` : '';
+    return `<li><span class="borough-report-dot" style="background:${color}"></span><span>${label}${weight}</span><strong>${value == null ? 'No data' : `${value}/100`}</strong></li>`;
   }).join('');
+  const notes = currentMethodology ? scoreMethodology.notes : [legacyScoreNote];
 
   return renderAreaReportPdf({
     css,
@@ -77,8 +83,8 @@ export const renderBoroughReportPdf = ({ name, description, score, breakdown }: 
           </div>
         </section>
         <section class="borough-report-card borough-report-note">
-          <h2>About this report</h2>
-          <p>The borough score weights available measures of safety, affordability, amenities, health and education.</p>
+          <h2>Score methodology</h2>
+          ${notes.map((note) => `<p>${note}</p>`).join('')}
           <span class="buyer-report-pdf-attribution"></span>
         </section>
       </main>

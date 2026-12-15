@@ -1,6 +1,7 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import prisma from '@config/database';
 import { ensureSubscriptionSeatLimit } from '@/services/payment.service';
+import { subscriptionBenefitsActive } from '@/repositories/billing.repository';
 import { sendAgencyInvitationEmail } from '@/utils/email';
 import { EntityNotFoundError, UnauthorizedError, ValidationError } from '@/utils/custom-error';
 
@@ -65,7 +66,7 @@ const getSeatUsage = async (
 export const getTeam = async (ownerUserId: string) => {
   const owner = await findOwnedAgency(ownerUserId);
   const subscription = await ensureSubscriptionSeatLimit(ownerUserId);
-  const seatLimit = subscription?.status === 'ACTIVE' ? subscription.seatLimit : 0;
+  const seatLimit = subscription?.status === 'ACTIVE' && subscriptionBenefitsActive(subscription) ? subscription.seatLimit : 0;
   const [usage, members, invitations] = await Promise.all([
     getSeatUsage(owner.agencyId, ownerUserId, seatLimit),
     prisma.$queryRaw<Array<{
@@ -128,6 +129,7 @@ export const createTeamInvitation = async (ownerUserId: string, rawEmail: string
     const subscriptions = await tx.$queryRaw<Array<{ seatLimit: number }>>`
       SELECT seat_limit AS "seatLimit" FROM billing_subscriptions
       WHERE user_id = ${ownerUserId}::uuid AND status = 'ACTIVE'::"BillingSubscriptionStatus"
+        AND paused_at IS NULL AND (cancel_at IS NULL OR cancel_at > timezone('UTC', CURRENT_TIMESTAMP))
       LIMIT 1
     `;
     const seatLimit = subscriptions[0]?.seatLimit ?? 0;
@@ -240,13 +242,16 @@ export const acceptTeamInvitation = async (userId: string, token: string) => {
       SELECT user_id FROM users WHERE user_id = ${invitation.ownerUserId}::uuid FOR UPDATE
     `;
     const seats = await tx.$queryRaw<Array<{ canJoin: boolean }>>`
-      SELECT (subscription.status = 'ACTIVE' AND subscription.seat_limit > (
+      SELECT CASE WHEN subscription.status = 'CANCELED' OR subscription.paused_at IS NOT NULL
+        OR subscription.cancel_at <= timezone('UTC', CURRENT_TIMESTAMP) THEN false
+        WHEN NOT subscription.cycle_allowance THEN true
+        ELSE subscription.status = 'ACTIVE' AND subscription.seat_limit > (
         SELECT COUNT(*) FROM user_agency
         WHERE agency_id = ${invitation.agencyId}::uuid
           AND user_id NOT IN (${invitation.ownerUserId}::uuid, ${userId}::uuid)
-      )) AS "canJoin"
+      ) END AS "canJoin"
       FROM billing_subscriptions AS subscription
-      WHERE subscription.user_id = ${invitation.ownerUserId}::uuid AND subscription.cycle_allowance
+      WHERE subscription.user_id = ${invitation.ownerUserId}::uuid
     `;
     if (seats[0]?.canJoin === false) {
       throw new ValidationError({ message: 'This team has no available seats', code: 'VALIDATION_ERROR' });

@@ -4,6 +4,8 @@ import config from '@config/index';
 import { getLegacySubscriptionPlanId, getSubscriptionMonthlyReportAllowance, subscriptionPlans } from '@/config/subscription-plans';
 import { getExpiringLegacyReportCredits, type CreditHistoryEntry } from '@/services/legacy-report-credits';
 import type { ScoreReportUpdateInput } from '@/generated/prisma/models';
+import type { Prisma } from '@/generated/prisma/client';
+import { findEligiblePromoCode, importConfiguredPromo } from '@/repositories/subscription-promo.repository';
 
 export type BillingStatus = 'INCOMPLETE' | 'ACTIVE' | 'PAST_DUE' | 'CANCELED' | 'UNPAID';
 
@@ -18,7 +20,12 @@ export interface BillingSubscriptionRow {
   cycleAllowance: boolean;
   currentPeriodEnd: Date | null;
   cancelAtPeriodEnd: boolean;
+  pausedAt: Date | null;
+  cancelAt: Date | null;
+  endedAt: Date | null;
 }
+
+type BillingDatabase = Pick<typeof prisma, '$queryRaw' | '$executeRaw'>;
 
 export const getReportCreditAccountUserId = async (
   userId: string,
@@ -41,28 +48,49 @@ export const getReportCreditAccountUserId = async (
   return rows[0]?.accountUserId ?? userId;
 };
 
-export const findBillingSubscription = async (userId: string) => {
-  const accountUserId = await getReportCreditAccountUserId(userId);
+export const findOwnedBillingSubscription = async (userId: string) => {
   const rows = await prisma.$queryRaw<BillingSubscriptionRow[]>`
     SELECT billing_subscription_id AS "billingSubscriptionId", user_id AS "userId",
       stripe_customer_id AS "stripeCustomerId", stripe_subscription_id AS "stripeSubscriptionId",
       status, plan_id AS "planId", seat_limit AS "seatLimit", cycle_allowance AS "cycleAllowance",
-      current_period_end AS "currentPeriodEnd", cancel_at_period_end AS "cancelAtPeriodEnd"
-    FROM billing_subscriptions WHERE user_id = ${accountUserId}::uuid LIMIT 1
+      current_period_end AS "currentPeriodEnd", cancel_at_period_end AS "cancelAtPeriodEnd",
+      paused_at AS "pausedAt", cancel_at AS "cancelAt", ended_at AS "endedAt"
+    FROM billing_subscriptions WHERE user_id = ${userId}::uuid LIMIT 1
   `;
   return rows[0] ?? null;
 };
 
-export const findBillingSubscriptionByStripeId = async (stripeSubscriptionId: string) => {
-  const rows = await prisma.$queryRaw<BillingSubscriptionRow[]>`
+export const findBillingSubscriptionByStripeId = async (stripeSubscriptionId: string, db: BillingDatabase = prisma) => {
+  const rows = await db.$queryRaw<BillingSubscriptionRow[]>`
     SELECT billing_subscription_id AS "billingSubscriptionId", user_id AS "userId",
       stripe_customer_id AS "stripeCustomerId", stripe_subscription_id AS "stripeSubscriptionId",
       status, plan_id AS "planId", seat_limit AS "seatLimit", cycle_allowance AS "cycleAllowance",
-      current_period_end AS "currentPeriodEnd", cancel_at_period_end AS "cancelAtPeriodEnd"
+      current_period_end AS "currentPeriodEnd", cancel_at_period_end AS "cancelAtPeriodEnd",
+      paused_at AS "pausedAt", cancel_at AS "cancelAt", ended_at AS "endedAt"
     FROM billing_subscriptions WHERE stripe_subscription_id = ${stripeSubscriptionId} LIMIT 1
   `;
   return rows[0] ?? null;
 };
+
+export const withSubscriptionLock = <T>(
+  stripeSubscriptionId: string,
+  run: (db: BillingDatabase) => Promise<T>,
+) => prisma.$transaction(async (tx) => {
+  await tx.$queryRaw`
+    SELECT true AS locked
+    FROM pg_advisory_xact_lock(hashtextextended(${`subscription-lifecycle:${stripeSubscriptionId}`}, 0))
+  `;
+  return run(tx);
+}, { timeout: 25_000 });
+
+interface SubscriptionLifecycle {
+  collectionPaused: boolean;
+  cancelAt: Date | null;
+  endedAt: Date | null;
+}
+
+export const subscriptionBenefitsActive = (subscription: BillingSubscriptionRow) =>
+  !subscription.pausedAt && (!subscription.cancelAt || subscription.cancelAt > new Date());
 
 export const saveBillingSubscription = async (data: {
   userId: string;
@@ -74,12 +102,17 @@ export const saveBillingSubscription = async (data: {
   cycleAllowance: boolean;
   currentPeriodEnd: Date | null;
   cancelAtPeriodEnd: boolean;
+  lifecycle?: SubscriptionLifecycle;
 }) => {
   const id = randomUUID();
   await prisma.$executeRaw`
     INSERT INTO billing_subscriptions
-      (billing_subscription_id, user_id, stripe_customer_id, stripe_subscription_id, status, plan_id, seat_limit, cycle_allowance, current_period_end, cancel_at_period_end)
-    VALUES (${id}::uuid, ${data.userId}::uuid, ${data.stripeCustomerId}, ${data.stripeSubscriptionId}, ${data.status}::"BillingSubscriptionStatus", ${data.planId}, ${data.seatLimit}, ${data.cycleAllowance}, ${data.currentPeriodEnd}, ${data.cancelAtPeriodEnd})
+      (billing_subscription_id, user_id, stripe_customer_id, stripe_subscription_id, status, plan_id, seat_limit, cycle_allowance,
+       current_period_end, cancel_at_period_end, paused_at, cancel_at, ended_at)
+    VALUES (${id}::uuid, ${data.userId}::uuid, ${data.stripeCustomerId}, ${data.stripeSubscriptionId}, ${data.status}::"BillingSubscriptionStatus",
+       ${data.planId}, ${data.seatLimit}, ${data.cycleAllowance}, ${data.currentPeriodEnd}, ${data.cancelAtPeriodEnd},
+       CASE WHEN ${data.lifecycle?.collectionPaused ?? false} THEN timezone('UTC', CURRENT_TIMESTAMP) END,
+       ${data.lifecycle?.cancelAt ?? null}, ${data.lifecycle?.endedAt ?? null})
     ON CONFLICT (user_id) DO UPDATE SET
       stripe_customer_id = EXCLUDED.stripe_customer_id,
       stripe_subscription_id = EXCLUDED.stripe_subscription_id,
@@ -96,28 +129,39 @@ export const saveBillingSubscription = async (data: {
       ),
       current_period_end = EXCLUDED.current_period_end,
       cancel_at_period_end = EXCLUDED.cancel_at_period_end,
+      paused_at = CASE WHEN EXCLUDED.paused_at IS NOT NULL
+        AND billing_subscriptions.stripe_subscription_id = EXCLUDED.stripe_subscription_id
+        THEN COALESCE(billing_subscriptions.paused_at, EXCLUDED.paused_at) ELSE EXCLUDED.paused_at END,
+      cancel_at = EXCLUDED.cancel_at,
+      ended_at = EXCLUDED.ended_at,
       updated_at = CURRENT_TIMESTAMP
   `;
   return findBillingSubscriptionByStripeId(data.stripeSubscriptionId);
 };
 
 export const updateBillingSubscription = async (stripeSubscriptionId: string, data: {
-  status: BillingStatus;
+  status?: BillingStatus;
   planId?: string | null;
   seatLimit?: number;
   cycleAllowance?: boolean;
   currentPeriodEnd?: Date | null;
   cancelAtPeriodEnd?: boolean;
-}) => {
-  await prisma.$executeRaw`
+  lifecycle?: SubscriptionLifecycle;
+}, db: BillingDatabase = prisma) => {
+  await db.$executeRaw`
     UPDATE billing_subscriptions
-    SET status = ${data.status}::"BillingSubscriptionStatus",
+    SET status = COALESCE(${data.status ?? null}::"BillingSubscriptionStatus", status),
       current_period_end = COALESCE(${data.currentPeriodEnd ?? null}, current_period_end),
       plan_id = CASE WHEN cycle_allowance AND ${data.cycleAllowance ?? null}::boolean IS FALSE THEN plan_id
         ELSE COALESCE(${data.planId ?? null}, plan_id) END,
       seat_limit = CASE WHEN cycle_allowance AND ${data.cycleAllowance ?? null}::boolean IS FALSE THEN seat_limit
         ELSE COALESCE(${data.seatLimit ?? null}, seat_limit) END,
       cancel_at_period_end = COALESCE(${data.cancelAtPeriodEnd ?? null}, cancel_at_period_end),
+      paused_at = CASE ${data.lifecycle?.collectionPaused ?? null}::boolean
+        WHEN true THEN COALESCE(paused_at, timezone('UTC', CURRENT_TIMESTAMP))
+        WHEN false THEN NULL ELSE paused_at END,
+      cancel_at = CASE WHEN ${!!data.lifecycle} THEN ${data.lifecycle?.cancelAt ?? null}::timestamp ELSE cancel_at END,
+      ended_at = CASE WHEN ${!!data.lifecycle} THEN ${data.lifecycle?.endedAt ?? null}::timestamp ELSE ended_at END,
       updated_at = CURRENT_TIMESTAMP
     WHERE stripe_subscription_id = ${stripeSubscriptionId}
   `;
@@ -352,8 +396,9 @@ export const completeGeneratedReport = async (
   userId: string,
   scoreReportId: string,
   reportUpdate: ScoreReportUpdateInput,
+  transaction?: Prisma.TransactionClient,
 ) => {
-  return prisma.$transaction(async (tx) => {
+  const complete = async (tx: Prisma.TransactionClient) => {
     const reportOwners = await tx.$queryRaw<Array<{ userId: string; purchaseRequired: boolean }>>`
       SELECT user_id AS "userId", COALESCE("reportData"->'purchaseRequired' = 'true'::jsonb, false) AS "purchaseRequired"
       FROM score_reports
@@ -393,6 +438,8 @@ export const completeGeneratedReport = async (
             ON subscription.stripe_subscription_id = candidate.stripe_subscription_id
           WHERE candidate.user_id = ${accountUserId}::uuid
             AND subscription.status IN ('ACTIVE', 'PAST_DUE')
+            AND subscription.paused_at IS NULL
+            AND (subscription.cancel_at IS NULL OR subscription.cancel_at > timezone('UTC', CURRENT_TIMESTAMP))
             AND candidate.period_start <= timezone('UTC', CURRENT_TIMESTAMP)
             AND candidate.period_end > timezone('UTC', CURRENT_TIMESTAMP)
           ORDER BY candidate.period_start DESC LIMIT 1
@@ -448,26 +495,31 @@ export const completeGeneratedReport = async (
       data: reportUpdate,
     });
     return true;
-  });
+  };
+  return transaction ? complete(transaction) : prisma.$transaction(complete);
 };
 
 export const getBillingStatus = async (userId: string) => {
-  const accountUserId = await getReportCreditAccountUserId(userId);
-  const subscription = await findBillingSubscription(userId);
+  const [accountUserId, owned] = await Promise.all([getReportCreditAccountUserId(userId), findOwnedBillingSubscription(userId)]);
+  const canManageSubscription = owned?.status === 'ACTIVE' || owned?.status === 'PAST_DUE'
+    || (!!owned?.pausedAt && owned.status !== 'CANCELED');
+  const subscription = canManageSubscription || accountUserId === userId
+    ? owned : await findOwnedBillingSubscription(accountUserId) ?? owned;
+  const mayUsePromo = (!owned || owned.status === 'INCOMPLETE')
+    && (!subscription || subscription.status === 'INCOMPLETE');
+  if (mayUsePromo) await importConfiguredPromo();
+  const eligiblePromo = mayUsePromo ? await findEligiblePromoCode(userId) : null;
   const users = await prisma.$queryRaw<Array<{
-    email: string;
     trialStartedAt: Date | null;
     trialEndsAt: Date | null;
     creditsBalance: number | null;
-    earlyAccessDiscountEligible: boolean;
     cycleReportsRemaining: number | null;
     cycleEndsAt: Date | null;
     canManageTeam: boolean;
   }>>`
-    SELECT requester.email, requester.trial_started_at AS "trialStartedAt",
+    SELECT requester.trial_started_at AS "trialStartedAt",
       requester.trial_ends_at AS "trialEndsAt",
       user_credits.credits_balance AS "creditsBalance",
-      requester.early_access_discount_eligible AS "earlyAccessDiscountEligible",
       cycle.remaining AS "cycleReportsRemaining", cycle.period_end AS "cycleEndsAt",
       (requester.role IN ('AGENCY', 'AGENT') AND EXISTS (
         SELECT 1 FROM agencies WHERE owner_user_id = requester.user_id
@@ -480,24 +532,24 @@ export const getBillingStatus = async (userId: string) => {
         ON subscription.stripe_subscription_id = period.stripe_subscription_id
       WHERE period.user_id = ${accountUserId}::uuid
         AND subscription.status IN ('ACTIVE', 'PAST_DUE')
+        AND subscription.paused_at IS NULL
+        AND (subscription.cancel_at IS NULL OR subscription.cancel_at > timezone('UTC', CURRENT_TIMESTAMP))
         AND period.period_start <= timezone('UTC', CURRENT_TIMESTAMP)
         AND period.period_end > timezone('UTC', CURRENT_TIMESTAMP)
       ORDER BY period.period_start DESC LIMIT 1
     ) AS cycle ON true
     WHERE requester.user_id = ${userId}::uuid LIMIT 1
   `;
-  const { email, canManageTeam, ...trial } = users[0] ?? {
-    email: '',
+  const { canManageTeam, ...trial } = users[0] ?? {
     trialStartedAt: null,
     trialEndsAt: null,
     creditsBalance: 0,
-    earlyAccessDiscountEligible: false,
     cycleReportsRemaining: null,
     cycleEndsAt: null,
     canManageTeam: false,
   };
   const trialActive = Boolean(trial.trialEndsAt && trial.trialEndsAt > new Date());
-  const monthlyReportAllowance = subscription?.status === 'ACTIVE'
+  const monthlyReportAllowance = subscription?.status === 'ACTIVE' && subscriptionBenefitsActive(subscription)
     ? getSubscriptionMonthlyReportAllowance(
       subscription.planId,
       subscription.seatLimit,
@@ -509,13 +561,12 @@ export const getBillingStatus = async (userId: string) => {
     trial,
     trialActive,
     canManageTeam,
+    canManageSubscription,
     creditsBalance: (trial.creditsBalance ?? 0) + (trial.cycleReportsRemaining ?? 0),
     cycleReportsRemaining: trial.cycleReportsRemaining,
     cycleEndsAt: trial.cycleEndsAt,
     monthlyReportAllowance,
-    earlyAccessDiscountEligible: Boolean(config.stripeFirstMonthPromoCode)
-      && config.stripeFirstMonthPromoEmails.has(email.toLowerCase())
-      && (!subscription || subscription.status === 'INCOMPLETE'),
+    earlyAccessDiscountEligible: !!eligiblePromo,
     subscription: subscription ? {
       ...subscription,
       seatLimit: subscription.seatLimit ?? 0,

@@ -5,13 +5,14 @@ import {
   _calculateLocationScoresForTest,
   _calculateMetricsScoreForTest,
   _getScoreReportWorkerRetryDelayMsForTest,
-} from '../services/score-report.service';
+} from './score-report.service.ts';
+import { scoreMethodology } from '@config/score-methodology.ts';
 
 const boroughMetrics = {
   score: 75,
   crimeScore: 10,
   affordabilityScore: 20,
-  transportScore: 8,
+  transportScore: 80,
   amenitiesScore: 7,
   healthScore: 70,
   educationScore: 8,
@@ -31,11 +32,12 @@ describe('score-report.service (pure functions)', () => {
     assert.deepStrictEqual(breakdown, {
       safety: 90,
       affordability: 80,
+      transport: 80,
       amenities: 70,
       health: 70,
       education: 80,
     });
-    assert.strictEqual(score, 78);
+    assert.strictEqual(score, 79);
   });
 
   it('should reuse borough metrics when scoring a postcode', () => {
@@ -55,6 +57,7 @@ describe('score-report.service (pure functions)', () => {
 
     assert.notStrictEqual(result.postcodeResult.score, result.boroughResult.score);
     assert.notDeepStrictEqual(result.postcodeResult.breakdown, result.boroughResult.breakdown);
+    assert.strictEqual(result.overallScore, 50);
   });
 
   it('should use a provided baseline score when category metrics are missing', () => {
@@ -87,9 +90,21 @@ describe('score-report.service (pure functions)', () => {
     });
   });
 
-  it('does not calculate a transport score from an explicit but unverified score field', () => {
-    const { breakdown } = _calculateMetricsScoreForTest({ transportScore: 73 });
-    assert.deepStrictEqual(breakdown, {});
+  it('applies each category weight to the full score without an additional baseline blend', () => {
+    const inputs = { crimeScore: 100, affordabilityScore: 100, transportScore: 0, amenitiesScore: 0, healthScore: 0, educationScore: 0, score: 100 };
+    const highestInputs = { crimeScore: 0, affordabilityScore: 0, transportScore: 100, amenitiesScore: 10, healthScore: 100, educationScore: 10 };
+    const expectedScores = [20, 20, 18, 16, 13, 13];
+    assert.deepStrictEqual(Object.entries(highestInputs).map(([key, value]) =>
+      _calculateMetricsScoreForTest({ ...inputs, [key]: value }).score), expectedScores);
+  });
+
+  it('uses recorded transport scores and redistributes missing or invalid input weights', () => {
+    assert.deepStrictEqual(_calculateMetricsScoreForTest({ transportScore: '73' }), { score: 73, breakdown: { transport: 73 } });
+    assert.deepStrictEqual(_calculateMetricsScoreForTest({ transportScore: 0 }), { score: 0, breakdown: { transport: 0 } });
+    for (const transportScore of ['Zone 1', '', -1, 101, null]) {
+      assert.deepStrictEqual(_calculateMetricsScoreForTest({ transportScore, healthScore: 90 }), { score: 90, breakdown: { health: 90 } });
+    }
+    assert.strictEqual(_calculateMetricsScoreForTest({ crimeScore: 20, transportScore: 0 }).score, 42);
   });
 
   it('should build a non-empty PDF buffer from a synthetic report', () => {
@@ -121,6 +136,12 @@ describe('score-report.service (pure functions)', () => {
     assert.ok(pdfText.includes('Prepared for: Admin User'));
     assert.ok(pdfText.includes('Borough - Safety: 90'));
     assert.ok(pdfText.includes('55% borough and 45% postcode'));
+    assert.ok(!pdfText.includes('Transport 18%'));
+    const currentPdfText = _buildPdfBufferForTest({
+      ...fakeReport,
+      reportData: { ...fakeReport.reportData, scoreMethodology },
+    }).toString('utf8');
+    assert.ok(currentPdfText.includes('Transport 18%'));
     assert.ok(pdfText.includes('Local buses'));
     assert.ok(!pdfText.includes('Hidden political field'));
     assert.ok(!pdfText.includes('Hidden nested political field'));

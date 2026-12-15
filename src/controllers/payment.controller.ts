@@ -2,6 +2,7 @@ import type { Request, Response } from 'express';
 import type { AuthenticatedRequest, ApiResponse } from '@/types';
 import * as paymentService from '@/services/payment.service';
 import { subscriptionPlans } from '@/config/subscription-plans';
+import type { SubscriptionChange } from '@/dto/subscription.dto';
 
 export const getSubscriptionPlans = (_req: Request, res: Response): void => {
   const plans = Object.entries(subscriptionPlans).map(([id, plan]) => ({ id, ...plan }));
@@ -45,14 +46,20 @@ export const createSubscriptionCheckout = async (req: AuthenticatedRequest, res:
 };
 
 export const validateSubscriptionPromoCode = async (req: AuthenticatedRequest, res: Response): Promise<void> => {
-  await paymentService.validateSubscriptionPromoCode(req.user!.userId, req.body.promoCode);
-  const response: ApiResponse<{ valid: true }> = { success: true, statusCode: 200, data: { valid: true } };
+  const data = await paymentService.validateSubscriptionPromoCode(req.user!.userId, req.body.promoCode);
+  const response: ApiResponse<typeof data> = { success: true, statusCode: 200, data };
   res.status(200).json(response);
 };
 
 export const getBilling = async (req: AuthenticatedRequest, res: Response): Promise<void> => {
   const data = await paymentService.getBilling(req.user!.userId);
   const response: ApiResponse<typeof data> = { success: true, statusCode: 200, data, message: 'Billing status fetched successfully' };
+  res.status(200).json(response);
+};
+
+export const updateSubscription = async (req: AuthenticatedRequest, res: Response): Promise<void> => {
+  const data = await paymentService.updateOwnedSubscription(req.user!.userId, req.body as SubscriptionChange);
+  const response: ApiResponse<typeof data> = { success: true, statusCode: 200, data };
   res.status(200).json(response);
 };
 

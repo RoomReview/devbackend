@@ -3,13 +3,14 @@ import * as boroughController from '@controllers/borough.controller';
 import { authenticate, authorize } from '@/middleware/auth.middleware';
 import { validateRequest } from '@/middleware/validation.middleware';
 import { PaginationQueryDto } from '@/dto/pagination.dto';
-import { CreateBoroughDto, UpdateBoroughDto } from '@/dto/borough.dto';
+import { BoroughReportRequestDto, CreateBoroughDto, UpdateBoroughDto } from '@/dto/borough.dto';
 import { auditAdminAction } from '@/middleware/admin-audit.middleware';
 
 const router = Router();
 
 router.get('/', validateRequest({ query: PaginationQueryDto }), boroughController.getAllBoroughs);
-router.get('/:id/report', boroughController.downloadBoroughReport);
+router.get('/:id/report', authenticate, boroughController.downloadBoroughReport);
+router.post('/:id/report', authenticate, validateRequest({ body: BoroughReportRequestDto }), boroughController.requestBoroughReport);
 router.get('/:id', boroughController.getBoroughById);
 router.get('/slug/:slug', boroughController.getBoroughBySlug);
 router.post(

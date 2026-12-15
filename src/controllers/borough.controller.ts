@@ -1,8 +1,12 @@
 import type { Request, Response } from 'express';
-import type { ApiResponse } from '@/types';
+import type { ApiResponse, AuthenticatedRequest } from '@/types';
 import * as boroughService from '@/services/borough.service';
-import { generateBoroughReportPdf } from '@/services/score-report.service';
-import type { CreateBoroughDto, UpdateBoroughDto } from '@/dto/borough.dto';
+import { generateScoreReportPdf, prepareBoroughDownloadReport } from '@/services/score-report.service';
+import { assertPaidReportAccess, createCheckout } from '@/services/payment.service';
+import { findBoroughDownloadReport } from '@/repositories/score-report.repository';
+import { EntityNotFoundError } from '@/utils/custom-error';
+import { ScoreStatus } from '@/dto/score.dto';
+import type { BoroughReportRequestDto, CreateBoroughDto, UpdateBoroughDto } from '@/dto/borough.dto';
 
 export const getAllBoroughs = async (
   req: Request,
@@ -55,8 +59,26 @@ export const getBoroughBySlug = async (
   res.status(200).json(response);
 };
 
-export const downloadBoroughReport = async (req: Request, res: Response): Promise<void> => {
-  const pdf = await generateBoroughReportPdf(String(req.params.id));
+export const requestBoroughReport = async (req: AuthenticatedRequest, res: Response): Promise<void> => {
+  const userId = req.user!.userId;
+  const { payment } = req.body as BoroughReportRequestDto;
+  const report = await prepareBoroughDownloadReport(String(req.params.id), userId, payment);
+  const checkout = payment === 'purchase' && report.status !== ScoreStatus.READY
+    ? await createCheckout(report.scoreReportId, userId)
+    : null;
+  const data = { scoreReportId: report.scoreReportId, status: report.status, checkoutUrl: checkout?.checkoutUrl ?? null };
+  const response: ApiResponse<typeof data> = { success: true, statusCode: 200, data };
+  res.status(200).json(response);
+};
+
+export const downloadBoroughReport = async (req: AuthenticatedRequest, res: Response): Promise<void> => {
+  const userId = req.user!.userId;
+  const report = await findBoroughDownloadReport(userId, String(req.params.id));
+  if (!report) {
+    throw new EntityNotFoundError({ message: 'Borough report not found', code: 'ENTITY_NOT_FOUND' });
+  }
+  await assertPaidReportAccess(report.scoreReportId, userId);
+  const pdf = await generateScoreReportPdf(report.scoreReportId);
   res.type('application/pdf').attachment('roomreview-borough-report.pdf').send(pdf);
 };
 

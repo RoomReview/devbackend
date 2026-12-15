@@ -4,6 +4,7 @@ import {
   number,
   record,
   any,
+  enum as enum_,
   type infer as _infer,
 } from 'zod';
 
@@ -30,3 +31,6 @@ export const UpdateBoroughDto = object({
 });
 
 export type UpdateBoroughDto = _infer<typeof UpdateBoroughDto>;
+
+export const BoroughReportRequestDto = object({ payment: enum_(['allowance', 'purchase']) });
+export type BoroughReportRequestDto = _infer<typeof BoroughReportRequestDto>;

@@ -1,6 +1,6 @@
 import logger, { LogContext } from '@/utils/logger';
 import prisma from '@config/database';
-import { getPostcodeLookupCandidates } from '@/utils/postcode';
+import { getPostcodeLookupCandidates, getPostcodePrefixCandidates } from '@/utils/postcode';
 import type { PostcodeRecord } from '@/types/postcode';
 
 type PostcodeSelect = Record<string, boolean | undefined>;
@@ -127,6 +127,7 @@ export const findPostcodeByCode = async (code: string, select?: PostcodeSelect):
 export interface FindPostcodesFilter {
   outcode?: string;
   outcodePrefix?: string;
+  postcodePrefix?: string;
   boroughId?: string;
 }
 
@@ -137,6 +138,11 @@ const buildPostcodeWhere = (filter?: FindPostcodesFilter): Record<string, unknow
   }
   if (filter?.outcodePrefix) {
     where.outcode = { startsWith: filter.outcodePrefix, mode: 'insensitive' };
+  }
+  if (filter?.postcodePrefix) {
+    where.OR = getPostcodePrefixCandidates(filter.postcodePrefix).map((prefix) => ({
+      code: { startsWith: prefix, mode: 'insensitive' },
+    }));
   }
   if (filter?.boroughId) {
     where.boroughId = filter.boroughId;

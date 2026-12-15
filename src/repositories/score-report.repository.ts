@@ -5,6 +5,7 @@ import {
 } from '@/generated/prisma/models';
 import logger, { LogContext } from '@/utils/logger';
 import prisma from '@config/database';
+import type { Prisma } from '@/generated/prisma/client';
 
 const logContext: LogContext = {
   service: 'ScoreReportRepository',
@@ -50,6 +51,15 @@ export const findScoreReportById = async (
     throw new Error('DB: find score report operation failed');
   });
 };
+
+export const findBoroughDownloadReport = (
+  userId: string,
+  boroughId: string,
+  db: Prisma.TransactionClient = prisma,
+) => db.scoreReport.findFirst({
+  where: { userId, boroughId, postcodeId: null, reportData: { path: ['reportType'], equals: 'borough' } },
+  orderBy: { createdAt: 'desc' },
+});
 
 export const updateScoreReport = async (
   scoreReportId: string,

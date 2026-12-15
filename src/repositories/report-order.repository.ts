@@ -68,7 +68,7 @@ export const createReportOrder = async (userId: string, scoreReportId: string, a
   return findReportOrder(orderId, userId, db);
 };
 
-export const findOrCreatePostcodeReportOrder = (
+export const findOrCreateLocationReportOrder = (
   userId: string,
   scoreReportId: string,
   amount: number,
