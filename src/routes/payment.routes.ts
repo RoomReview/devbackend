@@ -4,6 +4,8 @@ import { authenticate } from '@/middleware/auth.middleware';
 import { validateRequest } from '@/middleware/validation.middleware';
 import * as paymentController from '@/controllers/payment.controller';
 import { SubscriptionChangeDto } from '@/dto/subscription.dto';
+import { rateLimit } from '@/middleware/rateLimit.middleware';
+import type { AuthenticatedRequest } from '@/types';
 
 const router = Router();
 
@@ -11,7 +13,13 @@ router.get('/subscription/plans', paymentController.getSubscriptionPlans);
 router.get('/orders', authenticate, paymentController.getOrderHistory);
 router.get('/checkout/:sessionId', authenticate, paymentController.confirmCheckout);
 router.get('/billing', authenticate, paymentController.getBilling);
-router.patch('/subscription', authenticate, validateRequest({ body: SubscriptionChangeDto }), paymentController.updateSubscription);
+router.patch(
+  '/subscription',
+  authenticate,
+  rateLimit({ name: 'subscription-changes', limit: 12, windowMs: 60_000, key: (req: AuthenticatedRequest) => req.user!.userId }),
+  validateRequest({ body: SubscriptionChangeDto }),
+  paymentController.updateSubscription,
+);
 router.post(
   '/subscription/promo-code',
   authenticate,

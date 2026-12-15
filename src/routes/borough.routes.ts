@@ -10,6 +10,7 @@ const router = Router();
 
 router.get('/', validateRequest({ query: PaginationQueryDto }), boroughController.getAllBoroughs);
 router.get('/:id/report', authenticate, boroughController.downloadBoroughReport);
+router.get('/:id/report/access', authenticate, boroughController.getBoroughReportAccess);
 router.post('/:id/report', authenticate, validateRequest({ body: BoroughReportRequestDto }), boroughController.requestBoroughReport);
 router.get('/:id', boroughController.getBoroughById);
 router.get('/slug/:slug', boroughController.getBoroughBySlug);

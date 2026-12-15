@@ -17,8 +17,6 @@ it('manages the owner subscription, restores benefits and reconciles Stripe chan
   const subscriptionPath = '/api/v1/payments/subscription';
   const billingPath = '/api/v1/payments/billing';
   const end = new Date(Date.now() + 10 * 86_400_000);
-  const tomorrow = new Date(Date.now() + 86_400_000).toISOString().slice(0, 10);
-  const cancelAt = Date.parse(`${tomorrow}T00:00:00.000Z`) / 1000;
   const eventIds: string[] = [];
   t.after(async () => {
     for (const id of eventIds) await prisma.$executeRaw`DELETE FROM payment_webhook_events WHERE event_id = ${id}`;
@@ -74,15 +72,15 @@ it('manages the owner subscription, restores benefits and reconciles Stripe chan
       if (form['pause_collection[behavior]']) stripe.pause_collection = { behavior: form['pause_collection[behavior]'] };
       if (form.pause_collection === '') stripe.pause_collection = null;
       if ('cancel_at' in form) stripe.cancel_at = form.cancel_at ? Number(form.cancel_at) : null;
-      if (form.cancel_at_period_end === 'false') {
-        stripe.cancel_at_period_end = false;
-        stripe.cancel_at = null;
+      if (form.cancel_at_period_end !== undefined) {
+        stripe.cancel_at_period_end = form.cancel_at_period_end === 'true';
+        stripe.cancel_at = stripe.cancel_at_period_end ? stripe.items.data[0].current_period_end : null;
       }
     }
     return Response.json(stripe);
   });
-  const patch = (action: string, date?: string, authorization = owner) =>
-    request(app).patch(subscriptionPath).set('Authorization', authorization).send({ action, ...(date ? { date } : {}) });
+  const patch = (action: string, authorization = owner) =>
+    request(app).patch(subscriptionPath).set('Authorization', authorization).send({ action });
   const billing = async (authorization = owner) =>
     (await request(app).get(billingPath).set('Authorization', authorization).expect(200)).body.data;
   const team = async () => (await request(app).get('/api/v1/team').set('Authorization', owner).expect(200)).body.data;
@@ -97,45 +95,35 @@ it('manages the owner subscription, restores benefits and reconciles Stripe chan
   };
 
   await request(app).patch(subscriptionPath).send({ action: 'pause' }).expect(401);
-  await patch('pause', undefined, member).expect(404);
+  await patch('pause', member).expect(404);
   assert.equal((await billing(member)).canManageSubscription, false);
   assert.equal((await team()).seatLimit, 2);
   assert.equal((await billing()).creditsBalance, 3);
 
   const paused = await Promise.all([patch('pause').expect(200), patch('pause').expect(200)]);
-  assert.ok(paused[0].body.data.subscription.pausedAt);
-  assert.equal(paused[1].body.data.subscription.pausedAt, paused[0].body.data.subscription.pausedAt);
-  assert.deepEqual(updates, [{ 'pause_collection[behavior]': 'void' }]);
-  assert.equal((await billing(member)).creditsBalance, 0);
-  assert.equal((await team()).seatLimit, 0);
+  assert.equal(paused[0].body.data.subscription.cancelAtPeriodEnd, true);
+  assert.equal(paused[1].body.data.subscription.cancelAt, new Date(stripe.cancel_at! * 1000).toISOString());
+  assert.deepEqual(updates, [{ cancel_at_period_end: 'true' }]);
+  assert.equal((await billing(member)).creditsBalance, 3);
+  assert.equal((await team()).seatLimit, 2);
   assert.equal((await team()).members.length, 1);
-  await request(app).post('/api/v1/team/invitations').set('Authorization', owner).send({ email: 'new@example.test' }).expect(400);
   const createReport = () => request(app).post('/api/v1/score-reports').set('Authorization', member)
     .send({ boroughId, reportData: { reportType: 'buyer', meta: { overallScore: 72 } } });
-  await createReport().expect(400);
-
-  await patch('resume').expect(200);
-  assert.equal(updates[1].pause_collection, '');
-  assert.equal((await team()).seatLimit, 2);
   await createReport().expect(201);
   assert.equal((await billing(member)).creditsBalance, 2);
-  await webhook('customer.subscription.updated', { ...stripe, pause_collection: { behavior: 'void' } }).expect(200);
-  assert.equal((await billing()).subscription.pausedAt, null);
 
-  await patch('scheduleCancellation', '2020-01-01').expect(400);
-  await patch('scheduleCancellation', '2030-02-30').expect(400);
-  const scheduled = await patch('scheduleCancellation', tomorrow).expect(200);
-  assert.equal(scheduled.body.data.subscription.cancelAt, new Date(cancelAt * 1000).toISOString());
-  assert.equal(scheduled.body.data.creditsBalance, 2);
-  assert.deepEqual(updates[2], { cancel_at: String(cancelAt), proration_behavior: 'none' });
-  await patch('undoCancellation').expect(200);
+  await patch('resume').expect(200);
+  assert.equal(updates[1].cancel_at_period_end, 'false');
+  assert.equal((await team()).seatLimit, 2);
+  assert.equal((await billing(member)).creditsBalance, 2);
+  await webhook('customer.subscription.updated', { ...stripe, cancel_at_period_end: true }).expect(200);
   assert.equal((await billing()).subscription.cancelAt, null);
 
-  stripe.cancel_at_period_end = true;
+  stripe.pause_collection = { behavior: 'void' };
   await webhook('customer.subscription.updated').expect(200);
-  assert.equal((await billing()).subscription.cancelAtPeriodEnd, true);
-  await patch('undoCancellation').expect(200);
-  assert.equal(updates.at(-1)?.cancel_at_period_end, 'false');
+  await patch('resume').expect(200);
+  assert.equal(updates.at(-1)?.pause_collection, '');
+  await patch('pause').expect(200);
 
   stripe = { ...stripe, status: 'canceled', ended_at: Math.floor(Date.now() / 1000) };
   await webhook('customer.subscription.deleted').expect(200);
@@ -144,4 +132,6 @@ it('manages the owner subscription, restores benefits and reconciles Stripe chan
   assert.ok(ended.subscription.endedAt);
   assert.equal(ended.canManageSubscription, false);
   assert.equal(ended.creditsBalance, 0);
+  for (let index = 0; index < 7; index++) await patch('resume').expect(200);
+  await patch('resume').expect(429);
 });

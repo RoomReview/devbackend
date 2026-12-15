@@ -687,32 +687,19 @@ export const updateOwnedSubscription = async (userId: string, change: Subscripti
   const owned = await findOwnedSubscription(userId);
   await applySubscriptionChange(owned, (current) => {
     const cancellation = subscriptionState(current).lifecycle.cancelAt;
-    switch (change.action) {
-      case 'pause':
-        if (current.pause_collection) return null;
-        if (current.status !== 'active') {
-          throw new ValidationError({ message: 'Only an active subscription can be paused.', code: 'VALIDATION_ERROR' });
-        }
-        return new URLSearchParams({ 'pause_collection[behavior]': 'void' });
-      case 'resume':
-        return current.pause_collection ? new URLSearchParams({ pause_collection: '' }) : null;
-      case 'scheduleCancellation': {
-        const timestamp = Date.parse(`${change.date}T00:00:00.000Z`);
-        if (timestamp <= Date.now()) {
-          throw new ValidationError({ message: 'Choose a future cancellation date in UTC.', code: 'VALIDATION_ERROR' });
-        }
-        if (cancellation?.getTime() === timestamp) return null;
-        if (cancellation) {
-          throw new ValidationError({ message: 'Undo the scheduled cancellation before choosing another date.', code: 'VALIDATION_ERROR' });
-        }
-        return new URLSearchParams({ cancel_at: String(timestamp / 1000), proration_behavior: 'none' });
+    if (change.action === 'pause') {
+      if (cancellation || current.pause_collection) return null;
+      if (current.status !== 'active') {
+        throw new ValidationError({ message: 'Only an active subscription can be paused.', code: 'VALIDATION_ERROR' });
       }
-      case 'undoCancellation':
-        if (!cancellation) return null;
-        return current.cancel_at_period_end
-          ? new URLSearchParams({ cancel_at_period_end: 'false', proration_behavior: 'none' })
-          : new URLSearchParams({ cancel_at: '', proration_behavior: 'none' });
+      return new URLSearchParams({ cancel_at_period_end: 'true' });
     }
+    if (!cancellation && !current.pause_collection) return null;
+    const resume = new URLSearchParams({ proration_behavior: 'none' });
+    if (current.pause_collection) resume.set('pause_collection', '');
+    if (current.cancel_at_period_end) resume.set('cancel_at_period_end', 'false');
+    else if (cancellation) resume.set('cancel_at', '');
+    return resume;
   });
   return getBillingStatus(userId);
 };

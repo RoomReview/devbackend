@@ -79,6 +79,7 @@ it('manages promo eligibility, applies a one-invoice coupon and records a paid r
   const sessionForms: URLSearchParams[] = [];
   const couponForms: URLSearchParams[] = [];
   let providerStatus = 'incomplete';
+  let cancelAtPeriodEnd = false;
   let currentPeriodEnd = Math.floor(Date.now() / 1000) + 86_400;
   const subscriptionMetadata = {
     userId: buyerId, planId: 'individual', seats: '0', reportAllowance: 'cycle', promoCodeId: promoId,
@@ -111,7 +112,9 @@ it('manages promo eligibility, applies a one-invoice coupon and records a paid r
       return Response.json(session);
     }
     assert.equal(path, `/v1/subscriptions/${subscriptionId}`);
-    return Response.json({ id: subscriptionId, status: providerStatus, current_period_end: currentPeriodEnd, metadata: subscriptionMetadata });
+    if (init?.method === 'POST') cancelAtPeriodEnd = form.get('cancel_at_period_end') === 'true';
+    return Response.json({ id: subscriptionId, status: providerStatus, current_period_end: currentPeriodEnd,
+      cancel_at_period_end: cancelAtPeriodEnd, metadata: subscriptionMetadata });
   });
   const webhook = (type: string, object: object) => {
     const id = `evt_${randomUUID()}`;
@@ -161,5 +164,18 @@ it('manages promo eligibility, applies a one-invoice coupon and records a paid r
   }).expect(200);
   assert.equal((await promo()).redemptionCount, 1);
   assert.equal(couponForms.length, 1);
+  await patch({ active: true }).expect(200);
+  for (const action of ['pause', 'resume', 'pause', 'resume']) {
+    await request(app).patch('/api/v1/payments/subscription').set('Authorization', buyer).send({ action }).expect(200);
+  }
+  assert.equal((await promo()).redemptionCount, 1);
+  await validate(code).expect(400);
+  await webhook('customer.subscription.deleted', {
+    id: subscriptionId, status: 'canceled', ended_at: currentPeriodEnd, metadata: subscriptionMetadata,
+  }).expect(200);
+  await validate(code).expect(400);
+  await checkout(code).expect(400);
+  assert.equal((await promo()).redemptionCount, 1);
+  assert.equal(sessionForms.length, 2);
   assert.ok(await prisma.adminAuditLog.findFirst({ where: { actorUserId: adminId, resourceId: promoId } }));
 });

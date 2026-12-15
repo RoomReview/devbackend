@@ -61,6 +61,7 @@ describe('borough report paywall', () => {
 
   it('requires authentication and consumes one allowance for concurrent requests and repeat downloads', async () => {
     await request(app).get(boroughPath).expect(401);
+    await request(app).get(`${boroughPath}/access`).expect(401);
     await request(app).post(boroughPath).expect(401);
     await request(app).get(boroughPath).set('Authorization', auth(subscriberId)).expect(404);
     const preview = await request(app).post('/api/v1/score-reports/preview').send({ boroughId }).expect(200);
@@ -76,6 +77,9 @@ describe('borough report paywall', () => {
     assert.equal(report.status, 'READY');
     assert.equal(report.checkoutUrl, null);
     assert.deepEqual(second.body.data, report);
+    const access = await request(app).get(`${boroughPath}/access`).set('Authorization', auth(subscriberId)).expect(200);
+    assert.deepEqual(access.body.data, { scoreReportId: report.scoreReportId, status: 'READY' });
+    assert.equal((await request(app).get(`${boroughPath}/access`).set('Authorization', auth(buyerId)).expect(200)).body.data, null);
     assert.deepEqual((await openReport(subscriberId, 'purchase').expect(200)).body.data, report);
     await request(app).get(pdfPath(report.scoreReportId)).set('Authorization', auth(buyerId)).expect(401);
     await request(app).get(boroughPath).set('Authorization', auth(buyerId)).expect(404);
