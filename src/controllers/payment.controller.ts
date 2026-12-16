@@ -2,7 +2,7 @@ import type { Request, Response } from 'express';
 import type { AuthenticatedRequest, ApiResponse } from '@/types';
 import * as paymentService from '@/services/payment.service';
 import { subscriptionPlans } from '@/config/subscription-plans';
-import type { SubscriptionChange } from '@/dto/subscription.dto';
+import type { SubscriptionChange, SubscriptionUpgrade } from '@/dto/subscription.dto';
 
 export const getSubscriptionPlans = (_req: Request, res: Response): void => {
   const plans = Object.entries(subscriptionPlans).map(([id, plan]) => ({ id, ...plan }));
@@ -59,6 +59,19 @@ export const getBilling = async (req: AuthenticatedRequest, res: Response): Prom
 
 export const updateSubscription = async (req: AuthenticatedRequest, res: Response): Promise<void> => {
   const data = await paymentService.updateOwnedSubscription(req.user!.userId, req.body as SubscriptionChange);
+  const response: ApiResponse<typeof data> = { success: true, statusCode: 200, data };
+  res.status(200).json(response);
+};
+
+export const previewSubscriptionUpgrade = async (req: AuthenticatedRequest, res: Response): Promise<void> => {
+  const data = await paymentService.previewSubscriptionUpgrade(req.user!.userId, req.body.planId, req.body.timing ?? 'renewal');
+  const response: ApiResponse<typeof data> = { success: true, statusCode: 200, data };
+  res.status(200).json(response);
+};
+
+export const upgradeSubscription = async (req: AuthenticatedRequest, res: Response): Promise<void> => {
+  const requested = req.body as SubscriptionUpgrade;
+  const data = await paymentService.upgradeSubscription(req.user!.userId, { ...requested, timing: requested.timing ?? 'renewal' });
   const response: ApiResponse<typeof data> = { success: true, statusCode: 200, data };
   res.status(200).json(response);
 };

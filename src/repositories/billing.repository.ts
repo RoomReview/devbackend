@@ -27,6 +27,20 @@ export interface BillingSubscriptionRow {
 
 type BillingDatabase = Pick<typeof prisma, '$queryRaw' | '$executeRaw'>;
 
+export const lockSubscriptionOwner = (userId: string, db: Pick<BillingDatabase, '$queryRaw'>) =>
+  db.$queryRaw`SELECT user_id FROM users WHERE user_id = ${userId}::uuid FOR NO KEY UPDATE`;
+
+export const getSubscriptionSeatUsage = async (userId: string, db: Pick<BillingDatabase, '$queryRaw'> = prisma) => {
+  const [usage] = await db.$queryRaw<Array<{ memberCount: number; invitationCount: number }>>`
+    SELECT
+      (SELECT COUNT(*)::int FROM user_agency AS member JOIN agencies USING (agency_id)
+        WHERE agencies.owner_user_id = ${userId}::uuid AND member.user_id <> ${userId}::uuid) AS "memberCount",
+      (SELECT COUNT(*)::int FROM agency_invitations AS invitation JOIN agencies USING (agency_id)
+        WHERE agencies.owner_user_id = ${userId}::uuid AND accepted_at IS NULL AND expires_at > CURRENT_TIMESTAMP) AS "invitationCount"
+  `;
+  return usage;
+};
+
 export const getReportCreditAccountUserId = async (
   userId: string,
   queryable: Pick<typeof prisma, '$queryRaw'> = prisma,
@@ -180,7 +194,7 @@ const lockCreditAccountSubscription = async (
   userId: string,
   subscriptionId: string,
 ) => {
-  await tx.$queryRaw`SELECT user_id FROM users WHERE user_id = ${userId}::uuid FOR NO KEY UPDATE`;
+  await lockSubscriptionOwner(userId, tx);
   const subscriptions = await tx.$queryRaw<Array<{ cycleAllowance: boolean; planId: string | null; seatLimit: number }>>`
     SELECT cycle_allowance AS "cycleAllowance", plan_id AS "planId", seat_limit AS "seatLimit"
     FROM billing_subscriptions
@@ -283,7 +297,7 @@ const expireLegacySubscriptionBalance = async (
   `;
 };
 
-export const grantSubscriptionPeriod = (data: {
+type SubscriptionPeriodGrant = {
   userId: string;
   subscriptionId: string;
   invoiceId: string;
@@ -291,9 +305,12 @@ export const grantSubscriptionPeriod = (data: {
   end: Date;
   allowance: number;
   isRenewal: boolean;
-}) => prisma.$transaction(async (tx) => {
+  replacesAllowance?: boolean;
+};
+
+const grantSubscriptionPeriodInTransaction = async (data: SubscriptionPeriodGrant, tx: BillingDatabase) => {
   const subscription = await lockCreditAccountSubscription(tx, data.userId, data.subscriptionId);
-  if (!subscription || (!subscription.cycleAllowance && !data.isRenewal)
+  if (!subscription || (!subscription.cycleAllowance && !data.isRenewal && !data.replacesAllowance)
     || await wasInvoiceGrantedInLegacyBalance(tx, data.invoiceId)) {
     return false;
   }
@@ -310,8 +327,19 @@ export const grantSubscriptionPeriod = (data: {
     return false;
   }
 
-  if (!subscription.cycleAllowance) {
+  if (data.replacesAllowance) {
+    await tx.$executeRaw`
+      UPDATE subscription_report_periods SET remaining = 0, updated_at = CURRENT_TIMESTAMP
+      WHERE user_id = ${data.userId}::uuid AND stripe_subscription_id = ${data.subscriptionId}
+        AND period_start < ${data.start} AND period_end > ${data.start} AND remaining > 0
+    `;
+  }
+
+  if (data.replacesAllowance || !subscription.cycleAllowance) {
     await expireLegacySubscriptionBalance(tx, data.userId);
+  }
+
+  if (!subscription.cycleAllowance) {
     const planId = getLegacySubscriptionPlanId(subscription.planId, subscription.seatLimit);
     const seatLimit = planId ? subscriptionPlans[planId].users - 1 : subscription.seatLimit;
     await tx.$executeRaw`
@@ -322,7 +350,11 @@ export const grantSubscriptionPeriod = (data: {
     `;
   }
   return true;
-});
+};
+
+export const grantSubscriptionPeriod = (data: SubscriptionPeriodGrant, db?: BillingDatabase) =>
+  db ? grantSubscriptionPeriodInTransaction(data, db)
+    : prisma.$transaction((tx) => grantSubscriptionPeriodInTransaction(data, tx));
 
 export const grantAdminReportCredits = async (data: {
   userId: string;

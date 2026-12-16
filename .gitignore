@@ -9,9 +9,20 @@ dist
 .tsbuildinfo
 .idea/
 
-# Local RoomReview QA and client demo instructions
+# Local RoomReview QA and demo materials
+/.roomreview-dev-data/
+/docs/room-review/BIBLE.md
 /docs/room-review/QA_RUNBOOK.md
+/docs/room-review/QA_SCENARIOS.md
 /docs/room-review/RoomReview-Client-Demo.md
+/docs/room-review/DEV_DEMO_DATA.md
+/docs/room-review/demo-analytics-tables.sql
+/docs/room-review/dev-demo-data.json
+/docs/room-review/dev-demo-locations.sql
+/docs/room-review/capture-dev-demo-data.mjs
+/docs/room-review/seed-dev-demo-db.sh
+/docs/room-review/RoomReview-Demo-*.docx
+/docs/room-review/RoomReview-Demo-*.pdf
 
 # Local debugging output and generated owner reports
 /other-headers.txt

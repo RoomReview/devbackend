@@ -1,7 +1,7 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import prisma from '@config/database';
-import { ensureSubscriptionSeatLimit } from '@/services/payment.service';
-import { subscriptionBenefitsActive } from '@/repositories/billing.repository';
+import { ensureSubscriptionSeatLimit, getInvitationSeatLimit } from '@/services/payment.service';
+import { getSubscriptionSeatUsage, subscriptionBenefitsActive } from '@/repositories/billing.repository';
 import { sendAgencyInvitationEmail } from '@/utils/email';
 import { EntityNotFoundError, UnauthorizedError, ValidationError } from '@/utils/custom-error';
 
@@ -44,23 +44,12 @@ const findOwnedAgency = async (ownerUserId: string) => {
 };
 
 const getSeatUsage = async (
-  agencyId: string,
   ownerUserId: string,
   seatLimit: number,
   queryable: Pick<typeof prisma, '$queryRaw'> = prisma,
 ) => {
-  const rows = await queryable.$queryRaw<Array<{ memberCount: number; invitationCount: number }>>`
-    SELECT
-      (SELECT COUNT(*)::int FROM user_agency
-        WHERE agency_id = ${agencyId}::uuid AND user_id <> ${ownerUserId}::uuid) AS "memberCount",
-      (SELECT COUNT(*)::int FROM agency_invitations
-        WHERE agency_id = ${agencyId}::uuid AND accepted_at IS NULL AND expires_at > CURRENT_TIMESTAMP) AS "invitationCount"
-  `;
-  return calculateTeamSeatUsage(
-    seatLimit,
-    rows[0]?.memberCount ?? 0,
-    rows[0]?.invitationCount ?? 0,
-  );
+  const { memberCount, invitationCount } = await getSubscriptionSeatUsage(ownerUserId, queryable);
+  return calculateTeamSeatUsage(seatLimit, memberCount, invitationCount);
 };
 
 export const getTeam = async (ownerUserId: string) => {
@@ -68,7 +57,7 @@ export const getTeam = async (ownerUserId: string) => {
   const subscription = await ensureSubscriptionSeatLimit(ownerUserId);
   const seatLimit = subscription?.status === 'ACTIVE' && subscriptionBenefitsActive(subscription) ? subscription.seatLimit : 0;
   const [usage, members, invitations] = await Promise.all([
-    getSeatUsage(owner.agencyId, ownerUserId, seatLimit),
+    getSeatUsage(ownerUserId, seatLimit),
     prisma.$queryRaw<Array<{
       userId: string;
       email: string;
@@ -126,19 +115,21 @@ export const createTeamInvitation = async (ownerUserId: string, rawEmail: string
       throw new ValidationError({ message: 'Your agency profile is not available for team management', code: 'VALIDATION_ERROR' });
     }
 
-    const subscriptions = await tx.$queryRaw<Array<{ seatLimit: number }>>`
-      SELECT seat_limit AS "seatLimit" FROM billing_subscriptions
+    const subscriptions = await tx.$queryRaw<Array<{ seatLimit: number; stripeSubscriptionId: string }>>`
+      SELECT seat_limit AS "seatLimit", stripe_subscription_id AS "stripeSubscriptionId" FROM billing_subscriptions
       WHERE user_id = ${ownerUserId}::uuid AND status = 'ACTIVE'::"BillingSubscriptionStatus"
         AND paused_at IS NULL AND (cancel_at IS NULL OR cancel_at > timezone('UTC', CURRENT_TIMESTAMP))
       LIMIT 1
     `;
-    const seatLimit = subscriptions[0]?.seatLimit ?? 0;
-    const usage = await getSeatUsage(agency.agencyId, ownerUserId, seatLimit, tx);
+    const subscription = subscriptions[0];
+    const seatLimit = subscription?.seatLimit ? await getInvitationSeatLimit(subscription.stripeSubscriptionId, subscription.seatLimit) : 0;
+    const usage = await getSeatUsage(ownerUserId, seatLimit, tx);
     if (usage.availableSeats < 1) {
       throw new ValidationError({
-        message: seatLimit === 0
-          ? 'Your account has no available team seats'
-          : 'All team seats are occupied. Upgrade your subscription to invite more people.',
+        message: subscription && seatLimit < subscription.seatLimit
+          ? 'Your scheduled plan change limits how many people you can invite.'
+          : seatLimit === 0 ? 'Your account has no available team seats'
+            : 'All team seats are occupied. Upgrade your subscription to invite more people.',
         code: 'VALIDATION_ERROR',
       });
     }
@@ -179,7 +170,7 @@ export const createTeamInvitation = async (ownerUserId: string, rawEmail: string
       inviterName: [ownerUser.firstName, ownerUser.lastName].filter(Boolean).join(' ') || email,
       expiresAt,
     };
-  });
+  }, { timeout: 25_000 });
 
   try {
     await sendAgencyInvitationEmail(invitation.email, invitation.inviterName, invitation.agencyName, token);

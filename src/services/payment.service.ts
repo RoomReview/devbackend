@@ -14,15 +14,17 @@ import {
   updateBillingSubscription,
   withSubscriptionLock,
   subscriptionBenefitsActive,
+  lockSubscriptionOwner,
+  getSubscriptionSeatUsage,
   type BillingSubscriptionRow,
 } from '@/repositories/billing.repository';
-import type { SubscriptionChange } from '@/dto/subscription.dto';
+import type { SubscriptionChange, SubscriptionChangeTiming, SubscriptionUpgrade } from '@/dto/subscription.dto';
 import {
   deleteCheckoutAttempt, findEligiblePromoCode, recordImportedPromoRedemption, recordPromoRedemption,
   reserveSubscriptionCheckout, setCheckoutAttemptSession, withCheckoutAttempt,
 } from '@/repositories/subscription-promo.repository';
 import { enqueueScoreReportGeneration, getScoreReportById } from '@/services/score-report.service';
-import { getPaidInvoicePeriod, type StripeInvoice } from '@/services/subscription-invoice';
+import { getPaidInvoicePeriod, invoiceReplacesAllowance, type StripeInvoice } from '@/services/subscription-invoice';
 import { EntityNotFoundError, InternalServerError, UnauthorizedError, ValidationError } from '@/utils/custom-error';
 import logger, { LogContext } from '@/utils/logger';
 import { findUserById } from '@/repositories/users.repository';
@@ -31,6 +33,7 @@ import {
   isSubscriptionPlanId,
   subscriptionPlans,
   getSubscriptionMonthlyReportAllowance,
+  type SubscriptionPlanId,
 } from '@/config/subscription-plans';
 
 const logContext: LogContext = { service: 'payment.service', function: 'handleWebhook' };
@@ -60,7 +63,17 @@ type StripeSubscription = {
   customer?: string | null;
   metadata?: Record<string, string>;
   current_period_end?: number;
-  items?: { data: Array<{ current_period_end?: number }> };
+  items?: { data: Array<{
+    id?: string;
+    current_period_start?: number;
+    current_period_end?: number;
+    quantity?: number;
+    price?: { currency: string; recurring?: { interval: string; interval_count: number } | null };
+  }> };
+  schedule?: string | null;
+  billing_mode?: { type?: string };
+  latest_invoice?: string | StripeInvoice | null;
+  collection_method?: string;
   cancel_at_period_end?: boolean;
   cancel_at?: number | null;
   ended_at?: number | null;
@@ -112,6 +125,7 @@ const stripeRequest = async <T = StripeCheckoutSession>(
   path: string,
   body: URLSearchParams,
   idempotencyKey?: string,
+  stripeVersion?: string,
 ): Promise<T> => {
   if (!config.stripeSecretKey) {
     throw new InternalServerError({ message: 'Stripe is not configured', code: 'INTERNAL_SERVER_ERROR' });
@@ -123,11 +137,15 @@ const stripeRequest = async <T = StripeCheckoutSession>(
       Authorization: `Bearer ${config.stripeSecretKey}`,
       'Content-Type': 'application/x-www-form-urlencoded',
       ...(idempotencyKey ? { 'Idempotency-Key': idempotencyKey } : {}),
+      ...(stripeVersion ? { 'Stripe-Version': stripeVersion } : {}),
     },
     body,
   });
   const data = await response.json() as T & { error?: { message?: string } };
   if (!response.ok) {
+    if (response.status === 402 && body.get('payment_behavior') === 'error_if_incomplete') {
+      throw new ValidationError({ message: 'Stripe could not collect payment. Your plan has not changed.', code: 'VALIDATION_ERROR' });
+    }
     throw new InternalServerError({ message: data.error?.message ?? 'Stripe request failed', code: 'INTERNAL_SERVER_ERROR' });
   }
   return data;
@@ -478,6 +496,8 @@ const processWebhookEvent = async (event: { id: string; type: string; data: { ob
     if (!subscriptionId) return { handled: false };
     const isRenewal = invoice.billing_reason === 'subscription_cycle';
     const isFirstInvoice = invoice.billing_reason === 'subscription_create';
+    const invoiceMetadata = invoice.parent?.subscription_details?.metadata ?? undefined;
+    const replacesAllowance = invoiceReplacesAllowance(invoice);
     let subscription = await findBillingSubscriptionByStripeId(subscriptionId);
     const stripeSubscription = !subscription?.planId || subscription.cycleAllowance || isRenewal || isFirstInvoice
       ? await reconcileSubscription(subscriptionId, true)
@@ -500,23 +520,25 @@ const processWebhookEvent = async (event: { id: string; type: string; data: { ob
     }
     if (isFirstInvoice) await settleSubscriptionPromo(subscription.userId, subscriptionId, stripeSubscription?.metadata);
     let granted = false;
-    if (subscription.cycleAllowance || isRenewal) {
-      const period = getPaidInvoicePeriod(invoice);
+    if (subscription.cycleAllowance || isRenewal || replacesAllowance) {
+      const period = getPaidInvoicePeriod(invoice, replacesAllowance);
       if (period) {
+        const invoicePlan = subscriptionPlanMetadata(invoiceMetadata);
         granted = await grantSubscriptionPeriod({
           userId: subscription.userId,
           subscriptionId,
           invoiceId: invoice.id,
           ...period,
           allowance: getSubscriptionMonthlyReportAllowance(
-            subscription.planId,
-            subscription.seatLimit,
+            invoicePlan.cycleAllowance ? invoicePlan.planId : subscription.planId,
+            invoicePlan.cycleAllowance ? invoicePlan.seatLimit : subscription.seatLimit,
             stripeSubscription
               ? subscriptionMonthlyReports(stripeSubscription.metadata)
               : config.stripeSubscriptionCredits,
             true,
           ),
           isRenewal,
+          replacesAllowance,
         });
       }
     } else {
@@ -678,6 +700,13 @@ const applySubscriptionChange = async (
       return;
     }
     const change = buildChange(current);
+    if (change?.get('cancel_at_period_end') === 'true' && current.schedule) {
+      const schedule = await stripeGet<StripeSchedule>(`subscription_schedules/${encodeURIComponent(current.schedule)}`);
+      if (schedule.metadata?.roomReviewUpgrade === 'true') {
+        // Ending the subscription at this renewal also discards its future upgrade.
+        await stripeRequest(`subscription_schedules/${encodeURIComponent(schedule.id)}/release`, new URLSearchParams());
+      }
+    }
     const updated = change ? await stripeRequest<StripeSubscription>(path, change) : current;
     await updateBillingSubscription(stripeSubscriptionId, subscriptionState(updated), db);
   });
@@ -702,6 +731,236 @@ export const updateOwnedSubscription = async (userId: string, change: Subscripti
     return resume;
   });
   return getBillingStatus(userId);
+};
+
+type StripeSchedulePhase = {
+  start_date: number;
+  end_date: number;
+  metadata?: Record<string, string>;
+  discounts?: Array<{ discount?: string | null; coupon?: string | null; promotion_code?: string | null }> | null;
+  items: Array<{ price: string; quantity?: number }>;
+};
+
+type StripeSchedule = {
+  id: string;
+  metadata?: Record<string, string>;
+  current_phase: { start_date: number; end_date: number } | null;
+  phases: StripeSchedulePhase[];
+};
+
+const scheduleApiVersion = '2025-06-30.basil';
+
+export const getInvitationSeatLimit = async (subscriptionId: string, currentLimit: number) => {
+  const subscription = await stripeGet<StripeSubscription>(`subscriptions/${encodeURIComponent(subscriptionId)}`);
+  if (!subscription.schedule) return currentLimit;
+  const schedule = await stripeGet<StripeSchedule>(`subscription_schedules/${encodeURIComponent(subscription.schedule)}`);
+  const nextPhase = schedule.phases.find((phase) => phase.start_date === schedule.current_phase?.end_date);
+  const plan = subscriptionPlanMetadata(nextPhase?.metadata);
+  return nextPhase?.metadata?.roomReviewUpgrade === 'true' && plan.planId
+    ? Math.min(plan.seatLimit, currentLimit) : currentLimit;
+};
+
+const getUpgradeContext = async (owned: BillingSubscriptionRow, requestedPlanId: string, timing: SubscriptionChangeTiming, existing?: StripeSubscription) => {
+  if (!isSubscriptionPlanId(requestedPlanId)) {
+    throw new ValidationError({ message: 'Choose a valid subscription plan.', code: 'VALIDATION_ERROR' });
+  }
+  const plan = subscriptionPlans[requestedPlanId];
+  const subscription = existing ?? await stripeGet<StripeSubscription>(`subscriptions/${encodeURIComponent(owned.stripeSubscriptionId)}`);
+  const renewal = (subscriptionPeriodEnd(subscription)?.getTime() ?? 0) / 1000;
+  const item = subscription.items?.data[0];
+  if (subscription.status !== 'active' || subscription.pause_collection || subscription.cancel_at_period_end
+    || subscription.cancel_at || !renewal || renewal * 1000 <= Date.now()) {
+    throw new ValidationError({ message: 'An active subscription with a future renewal is required to upgrade.', code: 'VALIDATION_ERROR' });
+  }
+  if (subscription.collection_method !== 'charge_automatically' || subscription.items?.data.length !== 1
+    || item?.quantity !== 1 || item.price?.currency !== 'gbp' || item.price.recurring?.interval !== 'month'
+    || item.price.recurring.interval_count !== 1) {
+    throw new ValidationError({ message: 'This subscription cannot be changed online. Contact support to switch plans.', code: 'VALIDATION_ERROR' });
+  }
+  const currentPlan = subscriptionPlanMetadata(subscription.metadata);
+  const currentAllowance = getSubscriptionMonthlyReportAllowance(
+    currentPlan.planId ?? owned.planId, currentPlan.planId ? currentPlan.seatLimit : owned.seatLimit,
+    config.stripeSubscriptionCredits, currentPlan.cycleAllowance || owned.cycleAllowance,
+  );
+  if (requestedPlanId === (currentPlan.planId ?? owned.planId)) {
+    throw new ValidationError({ message: 'Choose a different subscription plan.', code: 'VALIDATION_ERROR' });
+  }
+  const schedule = subscription.schedule
+    ? await stripeGet<StripeSchedule>(`subscription_schedules/${encodeURIComponent(subscription.schedule)}`)
+    : null;
+  const nextPhase = schedule?.phases.find((phase) => phase.start_date >= renewal);
+  const scheduled = nextPhase?.metadata?.roomReviewUpgrade === 'true'
+    && nextPhase.metadata.planId === requestedPlanId && nextPhase.start_date === renewal && timing === 'renewal';
+  if (nextPhase && !scheduled) {
+    throw new ValidationError({ message: 'Your subscription already has a scheduled change.', code: 'VALIDATION_ERROR' });
+  }
+  return {
+    subscription,
+    schedule,
+    quote: { planId: requestedPlanId, name: plan.name,
+      amount: scheduled ? Number(nextPhase.metadata?.roomReviewUpgradeAmount) || plan.amount : plan.amount,
+      monthlyReports: plan.monthlyReports,
+      effectiveAt: renewal, scheduled, timing,
+      direction: plan.monthlyReports < currentAllowance ? 'downgrade' as const : 'upgrade' as const },
+  };
+};
+
+const getUpgradePrice = async (planId: SubscriptionPlanId, amount: number) => {
+  const lookupKey = `roomreview_${planId}_gbp_month_${amount}`;
+  const search = new URLSearchParams({ 'lookup_keys[]': lookupKey, active: 'true' });
+  const prices = await stripeGet<{ data: Array<{ id: string; currency: string; unit_amount: number; recurring?: { interval: string; interval_count: number } }> }>(`prices?${search}`);
+  const existing = prices.data.find((price) => price.currency === 'gbp' && price.unit_amount === amount
+    && price.recurring?.interval === 'month' && price.recurring.interval_count === 1);
+  if (existing) return existing.id;
+  const price = await stripeRequest<{ id: string }>('prices', new URLSearchParams({
+    currency: 'gbp', unit_amount: String(amount), 'recurring[interval]': 'month', lookup_key: lookupKey,
+    'product_data[name]': `RoomReview - ${subscriptionPlans[planId].name}`,
+  }), lookupKey);
+  return price.id;
+};
+
+const assertSubscriptionSeatCapacity = async (userId: string, planId: SubscriptionPlanId, db?: Parameters<typeof getSubscriptionSeatUsage>[1]) => {
+  const { memberCount, invitationCount } = await getSubscriptionSeatUsage(userId, db);
+  if (memberCount + invitationCount >= subscriptionPlans[planId].users) {
+    throw new ValidationError({ message: 'Remove team members or revoke pending invitations before switching to this plan.', code: 'VALIDATION_ERROR' });
+  }
+};
+
+const previewImmediatePlanInvoice = async (subscription: StripeSubscription, price: string, prorationDate: number) => {
+  const item = subscription.items?.data[0];
+  if (!item?.id || !item.current_period_start || item.current_period_start >= prorationDate || subscription.billing_mode?.type === 'flexible') {
+    throw new ValidationError({ message: 'This subscription can only switch plans at its next renewal.', code: 'VALIDATION_ERROR' });
+  }
+  const invoice = await stripeRequest<StripeInvoice>('invoices/create_preview', new URLSearchParams({
+    subscription: subscription.id,
+    'subscription_details[items][0][id]': item.id, 'subscription_details[items][0][price]': price,
+    'subscription_details[billing_cycle_anchor]': 'now', 'subscription_details[proration_behavior]': 'always_invoice',
+    'subscription_details[proration_date]': String(prorationDate),
+  }), undefined, scheduleApiVersion);
+  if (invoice.currency !== 'gbp' || typeof invoice.amount_due !== 'number') {
+    throw new InternalServerError({ message: 'Stripe did not return a total for this plan change.', code: 'INTERNAL_SERVER_ERROR' });
+  }
+  return invoice.amount_due;
+};
+
+export const previewSubscriptionUpgrade = async (userId: string, planId: string, timing: SubscriptionChangeTiming) => {
+  const { subscription, quote } = await getUpgradeContext(await findOwnedSubscription(userId), planId, timing);
+  if (!quote.scheduled) await assertSubscriptionSeatCapacity(userId, quote.planId);
+  if (timing === 'renewal') return { ...quote, dueNow: 0 };
+  const prorationDate = Math.floor(Date.now() / 1000);
+  const price = await getUpgradePrice(quote.planId, quote.amount);
+  const dueNow = await previewImmediatePlanInvoice(subscription, price, prorationDate);
+  return { ...quote, dueNow, prorationDate };
+};
+
+const recordImmediatePlanChange = async (
+  userId: string, subscription: StripeSubscription, allowance: number, db: NonNullable<Parameters<typeof grantSubscriptionPeriod>[1]>,
+) => {
+  const latestInvoice = subscription.latest_invoice;
+  const invoice = typeof latestInvoice === 'string' ? await stripeGet<StripeInvoice>(`invoices/${encodeURIComponent(latestInvoice)}`) : latestInvoice;
+  const period = invoice?.status === 'paid' && invoice.billing_reason === 'subscription_update'
+    ? getPaidInvoicePeriod(invoice, true) : null;
+  if (!period || !invoice) {
+    throw new InternalServerError({ message: 'Stripe has not confirmed the new billing cycle yet.', code: 'INTERNAL_SERVER_ERROR' });
+  }
+  await updateBillingSubscription(subscription.id, { ...subscriptionState(subscription), ...subscriptionPlanMetadata(subscription.metadata) }, db);
+  await grantSubscriptionPeriod({ userId, subscriptionId: subscription.id, invoiceId: invoice.id, ...period,
+    allowance, isRenewal: false, replacesAllowance: true }, db);
+  return invoice.amount_due ?? 0;
+};
+
+export const upgradeSubscription = async (userId: string, requested: SubscriptionUpgrade) => {
+  const owned = await findOwnedSubscription(userId);
+  return withSubscriptionLock(owned.stripeSubscriptionId, async (db) => {
+    const current = await findBillingSubscriptionByStripeId(owned.stripeSubscriptionId, db);
+    if (current?.userId !== userId) {
+      throw new EntityNotFoundError({ message: 'Active subscription not found', code: 'ENTITY_NOT_FOUND' });
+    }
+    await lockSubscriptionOwner(userId, db);
+    const provider = await stripeGet<StripeSubscription>(`subscriptions/${encodeURIComponent(current.stripeSubscriptionId)}`);
+    const changeKey = `roomreview-change-now-${provider.id}-${requested.effectiveAt}-${requested.planId}-${requested.prorationDate}`;
+    if (requested.timing === 'now' && isSubscriptionPlanId(requested.planId)
+      && provider.metadata?.planId === requested.planId && provider.metadata.roomReviewImmediateChange === changeKey) {
+      const plan = subscriptionPlans[requested.planId];
+      const dueNow = await recordImmediatePlanChange(userId, provider, plan.monthlyReports, db);
+      return {
+        ...requested, name: plan.name, amount: plan.amount, monthlyReports: plan.monthlyReports, scheduled: false, applied: true,
+        dueNow, direction: provider.metadata.roomReviewImmediateDirection === 'downgrade' ? 'downgrade' as const : 'upgrade' as const,
+      };
+    }
+    const { subscription, schedule, quote } = await getUpgradeContext(current, requested.planId, requested.timing, provider);
+    if (requested.amount !== quote.amount || requested.effectiveAt !== quote.effectiveAt) {
+      throw new ValidationError({ message: 'Your upgrade details changed. Review the price and renewal date again.', code: 'VALIDATION_ERROR' });
+    }
+    if (quote.scheduled) return { ...quote, dueNow: 0 };
+    await assertSubscriptionSeatCapacity(userId, quote.planId, db);
+
+    const price = await getUpgradePrice(quote.planId, quote.amount);
+    if (requested.timing === 'now') {
+      const { prorationDate } = requested;
+      const now = Math.floor(Date.now() / 1000);
+      if (!prorationDate || prorationDate > now || now - prorationDate > 300 || requested.dueNow === undefined) {
+        throw new ValidationError({ message: 'Review a fresh quote before confirming the price.', code: 'VALIDATION_ERROR' });
+      }
+      const dueNow = await previewImmediatePlanInvoice(subscription, price, prorationDate);
+      if (dueNow !== requested.dueNow) {
+        throw new ValidationError({ message: 'The amount due changed. Review the latest quote before confirming.', code: 'VALIDATION_ERROR' });
+      }
+      if (schedule) {
+        if (schedule.metadata?.roomReviewUpgrade !== 'true') {
+          throw new ValidationError({ message: 'Your subscription schedule cannot be changed online.', code: 'VALIDATION_ERROR' });
+        }
+        await stripeRequest(`subscription_schedules/${encodeURIComponent(schedule.id)}/release`, new URLSearchParams());
+      }
+      const changes = new URLSearchParams({
+        'items[0][id]': subscription.items!.data[0].id!, 'items[0][price]': price,
+        'items[0][quantity]': '1', billing_cycle_anchor: 'now',
+        proration_behavior: 'always_invoice', proration_date: String(prorationDate), payment_behavior: 'error_if_incomplete',
+        'metadata[planId]': quote.planId, 'metadata[credits]': String(quote.monthlyReports),
+        'metadata[seats]': String(subscriptionPlans[quote.planId].users - 1), 'metadata[reportAllowance]': 'cycle',
+        'metadata[roomReviewImmediateChange]': changeKey, 'metadata[roomReviewImmediateChangeAt]': String(prorationDate),
+        'metadata[roomReviewImmediatePrice]': price, 'metadata[roomReviewImmediateDirection]': quote.direction,
+        'expand[]': 'latest_invoice',
+      });
+      const updated = await stripeRequest<StripeSubscription>(`subscriptions/${encodeURIComponent(subscription.id)}`, changes, changeKey, scheduleApiVersion);
+      await recordImmediatePlanChange(userId, updated, quote.monthlyReports, db);
+      return { ...quote, dueNow, applied: true };
+    }
+    const key = `roomreview-upgrade-${subscription.id}-${quote.effectiveAt}`;
+    const activePhase = schedule?.phases.find((phase) => phase.start_date === schedule.current_phase?.start_date);
+    // An idempotent attach also recovers an interrupted request before the schedule was configured.
+    const managed = activePhase?.metadata?.roomReviewUpgrade === 'true' && schedule
+      ? schedule
+      : await stripeRequest<StripeSchedule>('subscription_schedules', new URLSearchParams({ from_subscription: subscription.id }), key, scheduleApiVersion);
+    const phase = managed.phases.find((phase) => phase.start_date === managed.current_phase?.start_date);
+    if (!phase || phase.items.length !== 1 || (schedule && schedule.id !== managed.id)) {
+      throw new ValidationError({ message: 'Your subscription schedule cannot be changed online.', code: 'VALIDATION_ERROR' });
+    }
+
+    const form = new URLSearchParams({
+      end_behavior: 'release', proration_behavior: 'none',
+      'phases[0][start_date]': String(phase.start_date), 'phases[0][end_date]': String(quote.effectiveAt),
+      'phases[0][items][0][price]': phase.items[0].price, 'phases[0][items][0][quantity]': '1',
+      'phases[0][proration_behavior]': 'none',
+      'phases[1][start_date]': String(quote.effectiveAt), 'phases[1][iterations]': '1',
+      'phases[1][items][0][price]': price, 'phases[1][items][0][quantity]': '1',
+      'phases[1][proration_behavior]': 'none',
+      'phases[1][metadata][roomReviewUpgrade]': 'true', 'phases[1][metadata][planId]': quote.planId,
+      'phases[1][metadata][roomReviewUpgradeAmount]': String(quote.amount),
+      'phases[1][metadata][reportAllowance]': 'cycle', 'phases[1][metadata][credits]': String(quote.monthlyReports),
+      'phases[1][metadata][seats]': String(subscriptionPlans[quote.planId].users - 1),
+      'metadata[roomReviewUpgrade]': 'true',
+    });
+    for (const [name, value] of Object.entries(phase.metadata ?? {})) form.set(`phases[0][metadata][${name}]`, value);
+    phase.discounts?.forEach((discount, index) => {
+      if (discount.discount) form.set(`phases[0][discounts][${index}][discount]`, discount.discount);
+      else if (discount.promotion_code) form.set(`phases[0][discounts][${index}][promotion_code]`, discount.promotion_code);
+      else if (discount.coupon) form.set(`phases[0][discounts][${index}][coupon]`, discount.coupon);
+    });
+    await stripeRequest<StripeSchedule>(`subscription_schedules/${encodeURIComponent(managed.id)}`, form,
+      `${key}-${quote.planId}-${quote.amount}`, scheduleApiVersion);
+    return { ...quote, scheduled: true, dueNow: 0 };
+  });
 };
 
 export const cancelSubscriptionAtPeriodEnd = async (userId: string) => {

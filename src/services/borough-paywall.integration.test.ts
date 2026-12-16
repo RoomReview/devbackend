@@ -80,6 +80,8 @@ describe('borough report paywall', () => {
     const access = await request(app).get(`${boroughPath}/access`).set('Authorization', auth(subscriberId)).expect(200);
     assert.deepEqual(access.body.data, { scoreReportId: report.scoreReportId, status: 'READY' });
     assert.equal((await request(app).get(`${boroughPath}/access`).set('Authorization', auth(buyerId)).expect(200)).body.data, null);
+    const exhausted = await openReport(buyerId, 'allowance').expect(400);
+    assert.equal(exhausted.body.error, 'REPORT_ALLOWANCE_EXHAUSTED');
     assert.deepEqual((await openReport(subscriberId, 'purchase').expect(200)).body.data, report);
     await request(app).get(pdfPath(report.scoreReportId)).set('Authorization', auth(buyerId)).expect(401);
     await request(app).get(boroughPath).set('Authorization', auth(buyerId)).expect(404);

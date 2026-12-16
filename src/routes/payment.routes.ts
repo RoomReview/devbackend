@@ -3,7 +3,7 @@ import { object, string } from 'zod';
 import { authenticate } from '@/middleware/auth.middleware';
 import { validateRequest } from '@/middleware/validation.middleware';
 import * as paymentController from '@/controllers/payment.controller';
-import { SubscriptionChangeDto } from '@/dto/subscription.dto';
+import { SubscriptionChangeDto, SubscriptionUpgradeDto, SubscriptionUpgradePreviewDto } from '@/dto/subscription.dto';
 import { rateLimit } from '@/middleware/rateLimit.middleware';
 import type { AuthenticatedRequest } from '@/types';
 
@@ -20,6 +20,11 @@ router.patch(
   validateRequest({ body: SubscriptionChangeDto }),
   paymentController.updateSubscription,
 );
+router.post('/subscription/upgrade/preview', authenticate,
+  validateRequest({ body: SubscriptionUpgradePreviewDto }), paymentController.previewSubscriptionUpgrade);
+router.post('/subscription/upgrade', authenticate,
+  rateLimit({ name: 'subscription-changes', limit: 12, windowMs: 60_000, key: (req: AuthenticatedRequest) => req.user!.userId }),
+  validateRequest({ body: SubscriptionUpgradeDto }), paymentController.upgradeSubscription);
 router.post(
   '/subscription/promo-code',
   authenticate,

@@ -450,7 +450,7 @@ export const prepareBoroughDownloadReport = async (
     if (payment === 'purchase') return report;
     const coveredByAllowance = await completeGeneratedReport(userId, report.scoreReportId, { status: ScoreStatus.READY }, tx);
     if (!coveredByAllowance) {
-      throw new ValidationError({ message: 'You have no reports left in your allowance.', code: 'VALIDATION_ERROR' });
+      throw new ValidationError({ message: 'You have no reports left in your allowance.', code: 'REPORT_ALLOWANCE_EXHAUSTED' });
     }
     return { ...report, status: ScoreStatus.READY };
   });
@@ -522,7 +522,7 @@ export const createScoreReportRequest = async (data: CreateScoreRequestDto, user
       await deleteScoreReport(report.scoreReportId);
       throw new ValidationError({
         message: 'A report credit is required to generate a report',
-        code: 'VALIDATION_ERROR',
+        code: 'REPORT_ALLOWANCE_EXHAUSTED',
       });
     }
     return await getScoreReportById(report.scoreReportId);
