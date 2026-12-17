@@ -15,7 +15,7 @@ import {
 import { findUserByEmail, findUserById, getReviewNotificationRecipient } from '@/repositories/users.repository';
 import { sendReviewModerationEmail } from '@/utils/email';
 import logger from '@/utils/logger';
-import { cancelSubscriptionAtPeriodEnd } from '@/services/payment.service';
+import { cancelSubscriptionAtPeriodEnd, endSubscriptionForBan } from '@/services/payment.service';
 import { GrantReportCreditsDto } from '@/dto/admin.dto';
 import {
   getReportCreditAccountUserId,
@@ -184,7 +184,7 @@ export const moderateReview = async (req: AuthenticatedRequest, res: Response): 
 };
 
 export const cancelUserSubscription = async (req: AuthenticatedRequest, res: Response): Promise<void> => {
-  const data = await cancelSubscriptionAtPeriodEnd(String(req.params.userId));
+  const data = await cancelSubscriptionAtPeriodEnd(String(req.params.userId), req.user!.userId);
   const response: ApiResponse<typeof data> = {
     success: true,
     statusCode: 200,
@@ -196,7 +196,9 @@ export const cancelUserSubscription = async (req: AuthenticatedRequest, res: Res
 
 export const toggleUserBan = async (req: AuthenticatedRequest, res: Response): Promise<void> => {
   const isActive = req.body.isActive === true;
-  const data = await setUserActive(String(req.params.userId), isActive);
+  const userId = String(req.params.userId);
+  if (!isActive) await endSubscriptionForBan(userId);
+  const data = await setUserActive(userId, isActive);
   const response: ApiResponse<typeof data> = {
     success: true,
     statusCode: 200,

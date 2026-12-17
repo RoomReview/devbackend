@@ -351,6 +351,9 @@ model BillingSubscription {
   seatLimit             Int                       @default(0) @map("seat_limit")
   currentPeriodEnd      DateTime?                 @map("current_period_end")
   cancelAtPeriodEnd     Boolean                   @default(false) @map("cancel_at_period_end")
+  cancellationActorId   String?                   @map("cancellation_actor_id") @db.Uuid
+  cancellationActorRole String?                   @map("cancellation_actor_role")
+  cancellationScheduledAt DateTime?               @map("cancellation_scheduled_at")
   pausedAt              DateTime?                 @map("paused_at")
   cancelAt              DateTime?                 @map("cancel_at")
   endedAt               DateTime?                 @map("ended_at")

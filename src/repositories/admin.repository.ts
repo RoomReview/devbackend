@@ -23,6 +23,9 @@ export interface AdminUser {
     status: string;
     cancelAtPeriodEnd: boolean;
     cancelAt: Date | null;
+    currentPeriodEnd: Date | null;
+    cancellationScheduledAt: Date | null;
+    cancellationActor: { role: 'customer' | 'admin'; name: string | null } | null;
   } | null;
 }
 
@@ -99,10 +102,17 @@ export const getAdminUsers = async (): Promise<AdminUser[]> => {
       CASE WHEN bs.billing_subscription_id IS NULL THEN NULL ELSE json_build_object(
         'status', bs.status::text,
         'cancelAtPeriodEnd', bs.cancel_at_period_end,
-        'cancelAt', bs.cancel_at
+        'cancelAt', bs.cancel_at AT TIME ZONE 'UTC',
+        'currentPeriodEnd', bs.current_period_end AT TIME ZONE 'UTC',
+        'cancellationScheduledAt', bs.cancellation_scheduled_at AT TIME ZONE 'UTC',
+        'cancellationActor', CASE WHEN bs.cancellation_actor_id IS NOT NULL AND (bs.cancel_at IS NOT NULL OR bs.cancel_at_period_end OR bs.status = 'CANCELED') THEN json_build_object(
+          'role', bs.cancellation_actor_role,
+          'name', NULLIF(TRIM(CONCAT_WS(' ', actor.first_name, actor.last_name)), '')
+        ) END
       ) END AS subscription
     FROM users u
     LEFT JOIN billing_subscriptions bs ON bs.user_id = u.user_id
+    LEFT JOIN users actor ON actor.user_id = bs.cancellation_actor_id
     ORDER BY u.created_at DESC
   `;
 };

@@ -1,6 +1,6 @@
 import { enum as enum_, number, object, string, type infer as Infer } from 'zod';
 
-export const SubscriptionChangeDto = object({ action: enum_(['pause', 'resume']) }).strict();
+export const SubscriptionChangeDto = object({ action: enum_(['pause', 'resume', 'keep-current-plan']) }).strict();
 
 export type SubscriptionChange = Infer<typeof SubscriptionChangeDto>;
 

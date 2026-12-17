@@ -20,6 +20,12 @@ router.patch(
   validateRequest({ body: SubscriptionChangeDto }),
   paymentController.updateSubscription,
 );
+router.post('/subscription/card', authenticate,
+  rateLimit({ name: 'subscription-card', limit: 8, windowMs: 60_000, key: (req: AuthenticatedRequest) => req.user!.userId }),
+  paymentController.createSubscriptionCardCheckout);
+router.post('/subscription/card/confirm', authenticate,
+  validateRequest({ body: object({ sessionId: string().regex(/^cs_(test|live)_[A-Za-z0-9]+$/).max(255) }).strict() }),
+  paymentController.confirmSubscriptionCard);
 router.post('/subscription/upgrade/preview', authenticate,
   validateRequest({ body: SubscriptionUpgradePreviewDto }), paymentController.previewSubscriptionUpgrade);
 router.post('/subscription/upgrade', authenticate,

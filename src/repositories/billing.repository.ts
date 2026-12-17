@@ -101,6 +101,9 @@ interface SubscriptionLifecycle {
   collectionPaused: boolean;
   cancelAt: Date | null;
   endedAt: Date | null;
+  cancellationActorId?: string | null;
+  cancellationActorRole?: 'customer' | 'admin' | null;
+  cancellationScheduledAt?: Date | null;
 }
 
 export const subscriptionBenefitsActive = (subscription: BillingSubscriptionRow) =>
@@ -122,11 +125,13 @@ export const saveBillingSubscription = async (data: {
   await prisma.$executeRaw`
     INSERT INTO billing_subscriptions
       (billing_subscription_id, user_id, stripe_customer_id, stripe_subscription_id, status, plan_id, seat_limit, cycle_allowance,
-       current_period_end, cancel_at_period_end, paused_at, cancel_at, ended_at)
+       current_period_end, cancel_at_period_end, paused_at, cancel_at, ended_at, cancellation_actor_id, cancellation_actor_role, cancellation_scheduled_at)
     VALUES (${id}::uuid, ${data.userId}::uuid, ${data.stripeCustomerId}, ${data.stripeSubscriptionId}, ${data.status}::"BillingSubscriptionStatus",
        ${data.planId}, ${data.seatLimit}, ${data.cycleAllowance}, ${data.currentPeriodEnd}, ${data.cancelAtPeriodEnd},
        CASE WHEN ${data.lifecycle?.collectionPaused ?? false} THEN timezone('UTC', CURRENT_TIMESTAMP) END,
-       ${data.lifecycle?.cancelAt ?? null}, ${data.lifecycle?.endedAt ?? null})
+       ${data.lifecycle?.cancelAt ?? null}, ${data.lifecycle?.endedAt ?? null},
+       ${data.lifecycle?.cancellationActorId ?? null}::uuid, ${data.lifecycle?.cancellationActorRole ?? null},
+       ${data.lifecycle?.cancellationScheduledAt ?? null})
     ON CONFLICT (user_id) DO UPDATE SET
       stripe_customer_id = EXCLUDED.stripe_customer_id,
       stripe_subscription_id = EXCLUDED.stripe_subscription_id,
@@ -148,6 +153,9 @@ export const saveBillingSubscription = async (data: {
         THEN COALESCE(billing_subscriptions.paused_at, EXCLUDED.paused_at) ELSE EXCLUDED.paused_at END,
       cancel_at = EXCLUDED.cancel_at,
       ended_at = EXCLUDED.ended_at,
+      cancellation_actor_id = EXCLUDED.cancellation_actor_id,
+      cancellation_actor_role = EXCLUDED.cancellation_actor_role,
+      cancellation_scheduled_at = EXCLUDED.cancellation_scheduled_at,
       updated_at = CURRENT_TIMESTAMP
   `;
   return findBillingSubscriptionByStripeId(data.stripeSubscriptionId);
@@ -175,6 +183,9 @@ export const updateBillingSubscription = async (stripeSubscriptionId: string, da
         WHEN true THEN COALESCE(paused_at, timezone('UTC', CURRENT_TIMESTAMP))
         WHEN false THEN NULL ELSE paused_at END,
       cancel_at = CASE WHEN ${!!data.lifecycle} THEN ${data.lifecycle?.cancelAt ?? null}::timestamp ELSE cancel_at END,
+      cancellation_actor_id = CASE WHEN ${!!data.lifecycle} THEN ${data.lifecycle?.cancellationActorId ?? null}::uuid ELSE cancellation_actor_id END,
+      cancellation_actor_role = CASE WHEN ${!!data.lifecycle} THEN ${data.lifecycle?.cancellationActorRole ?? null} ELSE cancellation_actor_role END,
+      cancellation_scheduled_at = CASE WHEN ${!!data.lifecycle} THEN ${data.lifecycle?.cancellationScheduledAt ?? null}::timestamp ELSE cancellation_scheduled_at END,
       ended_at = CASE WHEN ${!!data.lifecycle} THEN ${data.lifecycle?.endedAt ?? null}::timestamp ELSE ended_at END,
       updated_at = CURRENT_TIMESTAMP
     WHERE stripe_subscription_id = ${stripeSubscriptionId}

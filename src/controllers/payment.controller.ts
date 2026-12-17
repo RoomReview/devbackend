@@ -63,6 +63,18 @@ export const updateSubscription = async (req: AuthenticatedRequest, res: Respons
   res.status(200).json(response);
 };
 
+export const createSubscriptionCardCheckout = async (req: AuthenticatedRequest, res: Response): Promise<void> => {
+  const data = await paymentService.createSubscriptionCardCheckout(req.user!.userId);
+  const response: ApiResponse<typeof data> = { success: true, statusCode: 200, data };
+  res.status(200).json(response);
+};
+
+export const confirmSubscriptionCard = async (req: AuthenticatedRequest, res: Response): Promise<void> => {
+  const data = await paymentService.confirmSubscriptionCard(req.user!.userId, req.body.sessionId);
+  const response: ApiResponse<typeof data> = { success: true, statusCode: 200, data };
+  res.status(200).json(response);
+};
+
 export const previewSubscriptionUpgrade = async (req: AuthenticatedRequest, res: Response): Promise<void> => {
   const data = await paymentService.previewSubscriptionUpgrade(req.user!.userId, req.body.planId, req.body.timing ?? 'renewal');
   const response: ApiResponse<typeof data> = { success: true, statusCode: 200, data };
