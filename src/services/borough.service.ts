@@ -10,7 +10,7 @@ import {
 import {
   buildCrimeData,
   buildCrimeHighlight,
-    buildCrimeTrendData,
+  buildCrimeTrendData,
   buildDistrictData,
   buildEducationData,
   buildHousingStockData,
@@ -22,6 +22,7 @@ import prisma from '@config/database';
 import { EntityNotFoundError, ValidationError } from '@/utils/custom-error';
 import type { CreateBoroughDto, UpdateBoroughDto } from '@/dto/borough.dto';
 import { paginate, buildPaginatedResult } from '@/utils/helpers';
+import { Prisma } from '@/generated/prisma/client';
 
 export const getAllBoroughs = async (page: number, limit: number) => {
   const { offset } = paginate(page, limit);
@@ -55,7 +56,20 @@ const mapHousingStockRow = (row: Record<string, unknown>, boroughName: string) =
   netAdditionsRank: row.rank_net_additions == null ? null : Number(row.rank_net_additions),
 });
 
-const getBoroughComparisonData = async (boroughName: string) => {
+const optionalDataset = async <T>(query: Promise<T[]>): Promise<T[]> => {
+  try {
+    return await query;
+  } catch (error) {
+    // Analytics tables are loaded independently of application migrations.
+    if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2010') {
+      const adapterError = error.meta?.driverAdapterError as { cause?: { originalCode?: string } } | undefined;
+      if (error.meta?.code === '42P01' || adapterError?.cause?.originalCode === '42P01') return [];
+    }
+    throw error;
+  }
+};
+
+const getBoroughComparisonData = async (boroughName: string, allowMissingTables = false) => {
   const [priceRows, priceHistoryRows, housingRows, educationRows, policeRows] = await Promise.all([
     prisma.$queryRaw<Array<Record<string, unknown>>>`
       SELECT DISTINCT ON (borough_name)
@@ -86,7 +100,7 @@ const getBoroughComparisonData = async (boroughName: string) => {
     `,
     prisma.$queryRaw<Array<Record<string, unknown>>>`
       SELECT DISTINCT ON (borough_name)
-        borough_name, total_school_count, education_rank, gcse_attainment_8,
+        borough_name, year, total_school_count, education_rank, gcse_attainment_8,
         ks2_expectedstandard_read_write_maths, ofsted_goodand_outstanding
       FROM education_london
       WHERE lower(borough_name) <> 'london'
@@ -100,7 +114,7 @@ const getBoroughComparisonData = async (boroughName: string) => {
       WHERE lower(borough_name) <> 'london'
       ORDER BY borough_name, year DESC
     `,
-  ]);
+  ].map((query) => allowMissingTables ? optionalDataset(query) : query));
 
   const priceGrowthHistoryByBorough = new Map<string, Array<{ period: string; value: number }>>();
   for (const row of priceHistoryRows) {
@@ -125,6 +139,7 @@ const getBoroughComparisonData = async (boroughName: string) => {
     housingStockComparisonData: housingRows.map((row) => mapHousingStockRow(row, boroughName)),
     educationComparisonData: educationRows.map((row) => ({
       boroughName: normalizeBoroughName(String(row.borough_name)),
+      period: String(row.year ?? ''),
       totalSchools: Number(row.total_school_count ?? 0),
       educationRank: Number(row.education_rank ?? 0),
       gcseAttainment8: Number(row.gcse_attainment_8 ?? 0),
@@ -165,6 +180,43 @@ const getLatestBoroughDataset = async <T>(table: BoroughDatasetTable, boroughNam
       : `SELECT * FROM "${table}" WHERE borough_name = $1 ORDER BY ${orderByField} DESC LIMIT 10`;
   return (await prisma.$queryRawUnsafe(sql, boroughName)) as T[];
 };
+
+const buildPriceTrend = (rows: Array<Record<string, unknown>>) => rows
+  .map((row) => ({ year: Number(row.year), quarter: Number(row.quarter), value: Number(row.avg_price ?? 0) }))
+  .filter((row) => Number.isFinite(row.year) && Number.isFinite(row.value) && row.value > 0)
+  .reverse();
+
+export const getBoroughReportAnalytics = async (boroughName: string) => {
+  const read = (table: BoroughDatasetTable, name = boroughName) =>
+    optionalDataset(getLatestBoroughDataset<Record<string, unknown>>(table, name));
+  const [prices, rents, crime, education, londonPrices, londonRents, londonEducation, comparisons] = await Promise.all([
+    read('housing_price_quarterly'), read('rent_quarterly'), read('police_police'), read('education_london'),
+    read('housing_price_quarterly', 'London'), read('rent_quarterly', 'London'), read('education_london', 'London'),
+    getBoroughComparisonData(boroughName, true),
+  ]);
+  const educationPeriod = String(education[0]?.year ?? '');
+  const londonEducationRow = educationPeriod
+    ? londonEducation.find((row) => String(row.year) === educationPeriod)
+    : undefined;
+
+  return {
+    priceTrend: buildPriceTrend(prices),
+    londonPriceTrend: buildPriceTrend(londonPrices),
+    rentTrend: buildRentTrendData(rents).map(({ year, quarter, value }) => ({ year, quarter, value })),
+    londonRentTrend: buildRentTrendData(londonRents).map(({ year, quarter, value }) => ({ year, quarter, value })),
+    rentBySize: buildRentData(rents).filter(({ type }) => type !== 'average'),
+    crimeTrend: buildCrimeTrendData(crime),
+    crimeBreakdown: buildCrimeData(crime[0]),
+    educationPeriod,
+    education: buildEducationData(education),
+    londonEducation: buildEducationData(londonEducationRow ? [londonEducationRow] : []),
+    pricesAcrossLondon: comparisons.housingPriceComparisonData.map(({ boroughName, averagePrice, period }) => ({ boroughName, averagePrice, period })),
+    crimeAcrossLondon: comparisons.policingComparisonData,
+    educationAcrossLondon: comparisons.educationComparisonData,
+  };
+};
+
+export type BoroughReportAnalytics = Awaited<ReturnType<typeof getBoroughReportAnalytics>>;
 
 export const getBoroughById = async (id: string) => {
   const borough = await findBoroughById(id);
@@ -209,10 +261,7 @@ export const getBoroughById = async (id: string) => {
     rentData: buildRentData(rentQuarterlyRowsTyped),
     rentTrendData: buildRentTrendData(rentQuarterlyRowsTyped),
     propertyValueData: buildPropertyValueData(housingPriceRowsTyped),
-    priceTrendData: housingPriceRowsTyped
-      .map((row) => ({ year: Number(row.year), quarter: Number(row.quarter), value: Number(row.avg_price ?? 0) }))
-      .filter((row) => Number.isFinite(row.year) && Number.isFinite(row.value) && row.value > 0)
-      .reverse(),
+    priceTrendData: buildPriceTrend(housingPriceRowsTyped),
     crimeData: buildCrimeData(policeRowsTyped[0] ?? {}),
     crimeTrendData: buildCrimeTrendData(policeRowsTyped),
     crimeHighlight: buildCrimeHighlight(policeRowsTyped[0] ?? {}),

@@ -21,6 +21,7 @@ import { completeGeneratedReport } from '@/repositories/billing.repository';
 import { findReportOrderForReport } from '@/repositories/report-order.repository';
 import type { BoroughReportRequestDto } from '@/dto/borough.dto';
 import { renderBoroughReportPdf } from '@/services/borough-report-pdf.service';
+import { getBoroughReportAnalytics, type BoroughReportAnalytics } from '@/services/borough.service';
 import { legacyScoreNote, scoreMethodology, scoreWeightText } from '@config/score-methodology';
 
 const logContext: LogContext = {
@@ -409,6 +410,8 @@ export const prepareBoroughDownloadReport = async (
   if (!borough) {
     throw new EntityNotFoundError({ message: 'Borough not found', code: 'ENTITY_NOT_FOUND' });
   }
+  const hasSavedReport = await findBoroughDownloadReport(userId, boroughId);
+  const analytics = hasSavedReport ? undefined : await getBoroughReportAnalytics(borough.name);
 
   return prisma.$transaction(async (tx) => {
     // Keep report creation and allowance consumption together across concurrent requests for the same borough.
@@ -434,7 +437,10 @@ export const prepareBoroughDownloadReport = async (
     }
 
     const { score, breakdown } = calculateMetrics((borough.metrics ?? {}) as Record<string, unknown>);
-    const reportData = { reportType: 'borough', boroughName: borough.name, scoreMethodology, purchaseRequired: payment === 'purchase' };
+    const reportData = {
+      reportType: 'borough', boroughName: borough.name, scoreMethodology, purchaseRequired: payment === 'purchase',
+      ...(analytics ? { boroughAnalytics: analytics } : {}),
+    };
     const report = await tx.scoreReport.create({
       data: {
         userId,
@@ -773,12 +779,18 @@ export const generateScoreReportPdf = async (id: string, preparedForName = '') =
   const reportData = report.reportData as Record<string, unknown> | null;
   if (reportData?.reportType === 'borough') {
     const breakdown = report.scoreBreakdown as { borough: Record<string, number> } | null;
+    const name = typeof reportData.boroughName === 'string'
+      ? reportData.boroughName
+      : report.name?.replace(/^Borough report for /, '') ?? 'Borough';
+    const snapshot = reportData.boroughAnalytics as BoroughReportAnalytics | undefined;
     return renderBoroughReportPdf({
-      name: String(reportData.boroughName),
+      name,
       description: report.description,
       score: report.boroughScore,
       breakdown: breakdown?.borough ?? {},
       methodologyVersion: (reportData.scoreMethodology as { version?: number } | undefined)?.version,
+      analytics: snapshot ?? await getBoroughReportAnalytics(name),
+      analyticsDate: snapshot ? report.createdAt : new Date(),
     });
   }
   return buildPdfBuffer(report, preparedForName);
