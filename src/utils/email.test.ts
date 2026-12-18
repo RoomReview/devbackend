@@ -12,15 +12,13 @@ import {
 } from './email';
 
 interface CapturedEmail {
-  to?: string;
   from?: { email: string; name?: string };
   subject?: string;
-  text?: string;
-  html?: string;
+  content?: Array<{ type: string; value: string }>;
   template_id?: string;
   categories?: string[];
   personalizations?: Array<{
-    to: { email: string; name?: string };
+    to: Array<{ email: string; name?: string }>;
     dynamic_template_data?: Record<string, string>;
   }>;
   tracking_settings?: {
@@ -51,6 +49,12 @@ const getLastEmail = (): CapturedEmail => {
   return JSON.parse(body) as CapturedEmail;
 };
 
+const getContent = (email: CapturedEmail, type: 'text/plain' | 'text/html') => {
+  const value = email.content?.find((entry) => entry.type === type)?.value;
+  assert.ok(value, `Missing ${type} in SendGrid request`);
+  return value;
+};
+
 describe('sendVerificationEmail', () => {
   it('should send verification email', async () => {
     const toEmail = 'test@example.com';
@@ -69,15 +73,17 @@ describe('sendVerificationEmail', () => {
         name: 'RoomReview',
       },
       subject: 'Verify your RoomReview email address',
-      text: `Hi ${name},\n\nVerify your email address by opening this link:\n${new URL(`/verify-email?email=${encodeURIComponent(toEmail)}&code=${encodeURIComponent(code)}`, config.frontendUrl)}\n\nOr enter this verification code: ${code}\n\nRoomReview`,
-      html: `<p>Hi ${name},</p><p>Verify your email address by clicking the link below:</p><p><a href="${new URL(`/verify-email?email=${encodeURIComponent(toEmail)}&code=${encodeURIComponent(code)}`, config.frontendUrl).toString().replace(/&/g, '&amp;')}">Verify my email address</a></p><p>If the button does not work, enter this verification code on RoomReview:</p><p><strong>${code}</strong></p><p>RoomReview</p>`,
+      content: [
+        { type: 'text/plain', value: `Hi ${name},\n\nEnter this verification code on RoomReview to verify your email address: ${code}\n\nRoomReview` },
+        { type: 'text/html', value: `<p>Hi ${name},</p><p>Enter this verification code on RoomReview to verify your email address:</p><p><strong>${code}</strong></p><p>RoomReview</p>` },
+      ],
       categories: ['verification'],
       personalizations: [
         {
-          to: {
+          to: [{
             email: toEmail,
             name: name,
-          },
+          }],
         },
       ],
       mail_settings: {
@@ -89,13 +95,16 @@ describe('sendVerificationEmail', () => {
 
   });
 
-  it('preserves a team invitation through the email verification link', async () => {
+  it('escapes HTML in the verification greeting and sends the code without a link', async () => {
     if (!config.sendGridApiKey) {
       (config as any).sendGridApiKey = 'test';
     }
-    await sendVerificationEmail('agent@example.com', '123456', 'Agent', 'invitation-token');
+    await sendVerificationEmail('agent@example.com', '123456', '<Agent>');
     const data = getLastEmail();
-    assert.match(data.text, /teamInviteToken=invitation-token/);
+    assert.match(getContent(data, 'text/plain'), /123456/);
+    const html = getContent(data, 'text/html');
+    assert.match(html, /&lt;Agent&gt;/);
+    assert.doesNotMatch(html, /href=/);
   });
 
   it('should throw error if toEmail is not defined', async () => {
@@ -148,10 +157,10 @@ describe('sendResetPasswordEmail', () => {
       categories: ['reset-password'],
       personalizations: [
         {
-          to: {
+          to: [{
             email: toEmail,
             name: name,
-          },
+          }],
           dynamic_template_data: {
             ...config.sendGridTemplateParameters[
               config.sendResetPasswordCodeV1TemplateId
@@ -207,13 +216,15 @@ describe('sendReviewModerationEmail', () => {
     );
 
     const data = getLastEmail();
-    assert.equal(data.to, 'test@example.com');
+    const text = getContent(data, 'text/plain');
+    const html = getContent(data, 'text/html');
+    assert.equal(data.personalizations?.[0].to[0].email, 'test@example.com');
     assert.equal(data.categories[0], 'review-moderation');
-    assert.match(data.text, /not approved/i);
-    assert.match(data.text, /Please remove private details/);
-    assert.match(data.html, /&lt;Review&gt;/);
-    assert.match(data.html, /&lt;Please remove private details&gt;/);
-    assert.doesNotMatch(data.html, /<Please remove private details>/);
+    assert.match(text, /not approved/i);
+    assert.match(text, /Please remove private details/);
+    assert.match(html, /&lt;Review&gt;/);
+    assert.match(html, /&lt;Please remove private details&gt;/);
+    assert.doesNotMatch(html, /<Please remove private details>/);
   });
 });
 
@@ -241,13 +252,15 @@ describe('sendSubscriptionInvoiceEmail', () => {
       );
 
       const data = getLastEmail();
-      assert.equal(data.to, 'customer@example.com');
+      const text = getContent(data, 'text/plain');
+      const html = getContent(data, 'text/html');
+      assert.equal(data.personalizations?.[0].to[0].email, 'customer@example.com');
       assert.equal(data.from.email, config.emailFrom);
       assert.equal(data.subject, 'Your RoomReview subscription invoice <INV-123>');
-      assert.match(data.text, /£17\.50/);
-      assert.match(data.text, /https:\/\/billing\.example\.com\/invoice\?id=1&source=stripe/);
-      assert.match(data.html, /&lt;INV-123&gt;/);
-      assert.match(data.html, /id=1&amp;source=stripe/);
+      assert.match(text, /£17\.50/);
+      assert.match(text, /https:\/\/billing\.example\.com\/invoice\?id=1&source=stripe/);
+      assert.match(html, /&lt;INV-123&gt;/);
+      assert.match(html, /id=1&amp;source=stripe/);
       assert.equal(data.categories[0], 'subscription-invoice');
     } finally {
       (config as any).emailFrom = originalEmailFrom;
@@ -281,11 +294,13 @@ describe('sendAgencyInvitationEmail', () => {
     );
 
     const data = getLastEmail();
-    assert.equal(data.personalizations[0].to.email, 'agent@example.com');
-    assert.match(data.text, /invited you to join A&B Agency on RoomReview/);
-    assert.match(data.html, /&lt;Founder&gt;/);
-    assert.match(data.html, /A&amp;B Agency/);
-    assert.match(data.html, /team-invite\?token=invitation-token/);
+    const text = getContent(data, 'text/plain');
+    const html = getContent(data, 'text/html');
+    assert.equal(data.personalizations?.[0].to[0].email, 'agent@example.com');
+    assert.match(text, /invited you to join A&B Agency on RoomReview/);
+    assert.match(html, /&lt;Founder&gt;/);
+    assert.match(html, /A&amp;B Agency/);
+    assert.match(html, /team-invite\?token=invitation-token/);
     assert.equal(data.categories[0], 'agency-invitation');
   });
 });
@@ -303,7 +318,7 @@ describe('newsletter email helpers', () => {
     const data = getLastEmail();
     assert.equal(data.from.email, 'info@roomreview.co.uk');
     assert.match(
-      data.text,
+      getContent(data, 'text/plain'),
       new RegExp(
         `${config.websiteUrl}/api/v1/newsletter/confirm/confirmation-token`,
       ),
@@ -324,10 +339,11 @@ describe('newsletter email helpers', () => {
     );
 
     const data = getLastEmail();
+    const html = getContent(data, 'text/html');
     assert.equal(data.asm?.group_id, 123);
-    assert.match(data.html, /&lt;New article&gt;/);
-    assert.match(data.html, /&lt;Summary &amp; details&gt;/);
-    assert.match(data.html, /newsletter\/unsubscribe\/token/);
+    assert.match(html, /&lt;New article&gt;/);
+    assert.match(html, /&lt;Summary &amp; details&gt;/);
+    assert.match(html, /newsletter\/unsubscribe\/token/);
   });
 });
 

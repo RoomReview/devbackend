@@ -1,5 +1,7 @@
 import assert from 'node:assert';
 import { describe, it } from 'node:test';
+import { scoreMethodology } from '@config/score-methodology.ts';
+import { renderBoroughReportPdf } from '@/services/borough-report-pdf.service.ts';
 import { renderAreaReportPdf } from './report-pdf.service.ts';
 
 describe('report-pdf.service', () => {
@@ -62,5 +64,27 @@ describe('report-pdf.service', () => {
       }),
       { message: 'The report markup contains unsupported content' },
     );
+  });
+
+  it('renders the four-page borough report with housing, crime, and London benchmark data', async () => {
+    const quarter = { year: 2026, quarter: 3 };
+    const pdf = await renderBoroughReportPdf({
+      name: 'Camden', description: 'Local housing, safety, and education.', score: 72,
+      breakdown: { safety: 62, affordability: 41, transport: 88, amenities: 86, health: 76, education: 82 },
+      methodologyVersion: scoreMethodology.version, analyticsDate: new Date('2026-12-17T00:00:00Z'),
+      analytics: {
+        priceTrend: [{ ...quarter, value: 750000 }], londonPriceTrend: [{ ...quarter, value: 550000 }],
+        rentTrend: [{ ...quarter, value: 2400 }], londonRentTrend: [{ ...quarter, value: 1900 }], rentBySize: [],
+        crimeTrend: [{ year: 2026, totalCrimesPer1000: 100, londonAveragePer1000: 85 }], crimeBreakdown: [],
+        educationPeriod: '2025/26', education: [{ label: 'GCSE attainment 8', value: 55 }],
+        londonEducation: [{ label: 'GCSE attainment 8', value: 51 }],
+        pricesAcrossLondon: [{ period: '2026Q3', boroughName: 'Camden', averagePrice: 750000 }],
+        crimeAcrossLondon: [], educationAcrossLondon: [],
+      },
+    });
+    const contents = pdf.toString('latin1');
+    assert.match(contents, /^%PDF-/);
+    assert.equal((contents.match(/\/Type\s*\/Page\b/g) ?? []).length, 4);
+    assert.match(contents, /\/URI \(https:\/\/roomreview\.co\.uk\/?\)/);
   });
 });

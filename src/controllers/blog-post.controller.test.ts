@@ -8,6 +8,8 @@ import {
   getAllBlogPosts,
   getBlogPostById,
   getBlogPostBySlug,
+  getDraftBlogPostPdf,
+  getPublishedBlogPostPdf,
   getWordPressBlogPostForEditing,
   updateWordPressBlogPost,
 } from './blog-post.controller';
@@ -336,5 +338,28 @@ describe('blog post controller', () => {
       (response.body as { message: string }).message,
       'Blog post saved as a draft in RoomReview',
     );
+  });
+
+  it('downloads the original article PDF and keeps draft attachments out of public downloads', async (context) => {
+    const id = 'fc3d08b4-6924-4a46-8115-c42e53b7f946';
+    const original = Buffer.from('%PDF-1.7\n% RoomReview test attachment\n%%EOF', 'utf8');
+    const lookup = context.mock.method(blogPostRepository, 'findPdf', async (_id: string, status: string) =>
+      status === 'DRAFT' ? { filename: 'original-guide.pdf', content: original } : null);
+    const headers = new Map<string, string>();
+    const response = {
+      set(name: string, value: string) { headers.set(name, value); return this; },
+      attachment(name: string) { headers.set('filename', name); return this; },
+      type(value: string) { headers.set('Content-Type', value); return this; },
+      send: context.mock.fn(),
+    };
+    await assert.rejects(getPublishedBlogPostPdf(createRequest({}, id), response as unknown as Response), {
+      message: 'Article PDF not found',
+    });
+    await getDraftBlogPostPdf(createRequest({}, id), response as unknown as Response);
+    assert.deepEqual(lookup.mock.calls.map(({ arguments: args }) => args), [[id, 'PUBLISHED'], [id, 'DRAFT']]);
+    assert.equal(headers.get('Cache-Control'), 'no-store');
+    assert.equal(headers.get('Content-Type'), 'application/pdf');
+    assert.equal(headers.get('filename'), 'original-guide.pdf');
+    assert.deepEqual(response.send.mock.calls.map(({ arguments: args }) => args), [[original]]);
   });
 });

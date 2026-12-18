@@ -41,12 +41,8 @@ it('manages the owner subscription, restores benefits and reconciles Stripe chan
   };
   const owner = await makeSession(userId);
   const member = await makeSession(memberId);
-  const admin = await makeSession(adminId, UserRole.ADMIN, 'yuliia@roomreview.co.uk');
+  const admin = await makeSession(adminId, UserRole.ADMIN, 'roomrevievsuperpuperadmin@roomreview.co.uk');
   const agency = await prisma.agency.create({ data: { ownerUserId: userId, name: subscriptionId, isVerified: true } });
-  await prisma.$executeRaw`
-    INSERT INTO user_agency (user_agency_id, user_id, agency_id, is_verified, created_at, updated_at)
-    VALUES (${randomUUID()}::uuid, ${memberId}::uuid, ${agency.agencyId}::uuid, true, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
-  `;
   await prisma.borough.create({ data: { boroughId, name: boroughId, slug: boroughId } });
   await saveBillingSubscription({
     userId, stripeCustomerId, stripeSubscriptionId: subscriptionId, status: 'ACTIVE',
@@ -59,15 +55,57 @@ it('manages the owner subscription, restores benefits and reconciles Stripe chan
   let stripe = {
     id: subscriptionId,
     status: 'active',
-    items: { data: [{ current_period_end: Math.floor(end.getTime() / 1000) }] },
+    collection_method: 'charge_automatically',
+    items: { data: [{ id: 'si_lifecycle', quantity: 1, current_period_start: Math.floor(Date.now() / 1000) - 3600,
+      current_period_end: Math.floor(end.getTime() / 1000),
+      price: { currency: 'gbp', recurring: { interval: 'month', interval_count: 1 } } }] },
     metadata: { userId, planId: 'professional', seats: '2', reportAllowance: 'cycle' } as Record<string, string>,
     pause_collection: null as { behavior: string } | null,
     cancel_at: null as number | null,
     cancel_at_period_end: false,
     ended_at: null as number | null,
+    schedule: null as string | null,
   };
+  const scheduleId = 'sub_sched_lifecycle';
+  const phase = { start_date: Math.floor(Date.now() / 1000) - 3600,
+    end_date: stripe.items.data[0].current_period_end, items: [{ price: 'price_professional' }] };
+  let scheduledMetadata: Record<string, string> | null = null;
+  let rejectSchedule = true;
+  const stripeSchedule = () => ({ id: scheduleId, current_phase: phase,
+    metadata: scheduledMetadata ? { roomReviewUpgrade: 'true' } : {},
+    phases: scheduledMetadata ? [phase, { start_date: phase.end_date, metadata: scheduledMetadata }] : [phase],
+  });
   const updates: Array<Record<string, string>> = [];
   t.mock.method(globalThis, 'fetch', async (url: string, init?: RequestInit) => {
+    if (url.includes('/prices?')) {
+      const lookupKey = new URL(url).searchParams.get('lookup_keys[]')!;
+      return Response.json({ data: [{ id: `price_${lookupKey}`, currency: 'gbp', unit_amount: Number(lookupKey.split('_').at(-1)),
+        recurring: { interval: 'month', interval_count: 1 } }] });
+    }
+    if (url.endsWith('/invoices/create_preview')) {
+      return Response.json({ currency: 'gbp', amount_due: 14900 });
+    }
+    if (url.endsWith('/subscription_schedules') && init?.method === 'POST') {
+      assert.equal(stripe.cancel_at_period_end, false);
+      stripe.schedule = scheduleId;
+      return Response.json(stripeSchedule());
+    }
+    if (url.endsWith(`/subscription_schedules/${scheduleId}/release`)) {
+      stripe.schedule = null;
+      scheduledMetadata = null;
+      return Response.json({ id: scheduleId });
+    }
+    if (url.endsWith(`/subscription_schedules/${scheduleId}`)) {
+      if (init?.method === 'POST') {
+        if (rejectSchedule) return Response.json({ error: { message: 'Test schedule error' } }, { status: 400 });
+        scheduledMetadata = {};
+        for (const [key, value] of new URLSearchParams(init.body as URLSearchParams)) {
+          const name = /^phases\[1\]\[metadata\]\[(.+)\]$/.exec(key)?.[1];
+          if (name) scheduledMetadata[name] = value;
+        }
+      }
+      return Response.json(stripeSchedule());
+    }
     if (url.endsWith('/checkout/sessions') && init?.method === 'POST') {
       const form = new URLSearchParams(init.body as URLSearchParams);
       assert.equal(form.get('mode'), 'setup');
@@ -90,6 +128,11 @@ it('manages the owner subscription, restores benefits and reconciles Stripe chan
     if (init?.method === 'POST') {
       const form = Object.fromEntries(init.body as URLSearchParams);
       updates.push(form);
+      if (form.billing_cycle_anchor === 'now') {
+        assert.equal(form.cancel_at_period_end, 'false');
+        assert.equal(form.payment_behavior, 'error_if_incomplete');
+        return Response.json({ error: { message: 'Test card declined' } }, { status: 402 });
+      }
       for (const [key, value] of Object.entries(form)) {
         const name = /^metadata\[(.+)\]$/.exec(key)?.[1];
         if (name && value) stripe.metadata[name] = value;
@@ -110,8 +153,7 @@ it('manages the owner subscription, restores benefits and reconciles Stripe chan
   const billing = async (authorization = owner) =>
     (await request(app).get(billingPath).set('Authorization', authorization).expect(200)).body.data;
   const team = async () => (await request(app).get('/api/v1/team').set('Authorization', owner).expect(200)).body.data;
-  const webhook = (type: string, object = stripe) => {
-    const id = `evt_${randomUUID()}`;
+  const webhook = (type: string, object: object = stripe, id = `evt_${randomUUID()}`) => {
     eventIds.push(id);
     const body = JSON.stringify({ id, type, data: { object } });
     const timestamp = Math.floor(Date.now() / 1000);
@@ -119,6 +161,21 @@ it('manages the owner subscription, restores benefits and reconciles Stripe chan
     return request(app).post('/api/v1/payments/webhook').set('Content-Type', 'application/json')
       .set('stripe-signature', `t=${timestamp},v1=${digest}`).send(body);
   };
+
+  const pending = await prisma.agencyInvitation.create({ data: {
+    agencyId: agency.agencyId, email: 'invited@example.test', expiresAt: end,
+    tokenHash: createHmac('sha256', userId).update('invitation').digest('hex'),
+  } });
+  const previewDowngrade = () => request(app).post(`${subscriptionPath}/upgrade/preview`).set('Authorization', owner)
+    .send({ planId: 'individual', timing: 'renewal' });
+  const blocked = await previewDowngrade().expect(400);
+  assert.match(blocked.body.message, /Remove team members or revoke pending invitations/);
+  await prisma.agencyInvitation.delete({ where: { agencyInvitationId: pending.agencyInvitationId } });
+  assert.equal((await previewDowngrade().expect(200)).body.data.direction, 'downgrade');
+  await prisma.$executeRaw`
+    INSERT INTO user_agency (user_agency_id, user_id, agency_id, is_verified, created_at, updated_at)
+    VALUES (${randomUUID()}::uuid, ${memberId}::uuid, ${agency.agencyId}::uuid, true, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+  `;
 
   await request(app).patch(subscriptionPath).send({ action: 'pause' }).expect(401);
   await patch('pause', member).expect(404);
@@ -163,7 +220,61 @@ it('manages the owner subscription, restores benefits and reconciles Stripe chan
   await confirmCard();
   assert.equal(updates.length, updateCount);
 
-  for (let index = 0; index < 8; index++) await patch('resume').expect(200);
+  stripe.cancel_at_period_end = true;
+  stripe.cancel_at = phase.end_date;
+  await webhook('customer.subscription.updated').expect(200);
+  const immediate = await request(app).post(`${subscriptionPath}/upgrade/preview`).set('Authorization', owner)
+    .send({ planId: 'small-team', timing: 'now' }).expect(200);
+  assert.equal(immediate.body.data.resumesRenewal, true);
+  const { prorationDate } = immediate.body.data;
+  await request(app).post(`${subscriptionPath}/upgrade`).set('Authorization', owner)
+    .send({ planId: 'small-team', amount: 14900, effectiveAt: phase.end_date, timing: 'now',
+      dueNow: 14900, prorationDate, resumesRenewal: true }).expect(400);
+  assert.equal(stripe.cancel_at_period_end, true);
+  const preview = await request(app).post(`${subscriptionPath}/upgrade/preview`).set('Authorization', owner)
+    .send({ planId: 'small-team', timing: 'renewal' }).expect(200);
+  const { planId, amount, effectiveAt, timing, dueNow, resumesRenewal } = preview.body.data;
+  assert.equal(resumesRenewal, true);
+  assert.equal(dueNow, 0);
+  assert.equal(stripe.cancel_at_period_end, true);
+  const switchPlan = () => request(app).post(`${subscriptionPath}/upgrade`).set('Authorization', owner)
+    .send({ planId, amount, effectiveAt, timing, dueNow, resumesRenewal });
+  await switchPlan().expect(500);
+  assert.equal(stripe.cancel_at_period_end, true);
+  assert.equal(stripe.schedule, null);
+  rejectSchedule = false;
+  const switched = await switchPlan().expect(200);
+  assert.equal(switched.body.data.scheduled, true);
+  assert.equal(stripe.cancel_at_period_end, false);
+  const renewed = await billing();
+  assert.equal(renewed.subscription.cancelAt, null);
+  assert.equal(renewed.scheduledChange.planId, 'small-team');
+  assert.equal(renewed.creditsBalance, 2);
+
+  const replacement = (await request(app).post(`${subscriptionPath}/upgrade/preview`).set('Authorization', owner)
+    .send({ planId: 'branch', timing: 'renewal' }).expect(200)).body.data;
+  assert.equal(replacement.replacesScheduledChange, true);
+  await request(app).post(`${subscriptionPath}/upgrade`).set('Authorization', owner)
+    .send({ planId: replacement.planId, amount: replacement.amount, effectiveAt: replacement.effectiveAt,
+      timing: replacement.timing, dueNow: replacement.dueNow, resumesRenewal: replacement.resumesRenewal }).expect(200);
+  assert.equal((await billing()).scheduledChange.planId, 'branch');
+  await patch('keep-current-plan').expect(200);
+  assert.equal((await billing()).scheduledChange, null);
+  assert.equal((await billing()).creditsBalance, 2);
+
+  const paymentFailedInvoice = { id: `in_${randomUUID()}`, subscription: subscriptionId, billing_reason: 'subscription_cycle' };
+  stripe.status = 'past_due';
+  await webhook('invoice.payment_failed', paymentFailedInvoice).expect(200);
+  assert.equal((await billing()).subscription.status, 'PAST_DUE');
+  assert.equal((await billing()).creditsBalance, 2);
+  const [failedGrant] = await prisma.$queryRaw<Array<{ count: bigint }>>`
+    SELECT count(*) FROM subscription_report_periods WHERE stripe_invoice_id = ${paymentFailedInvoice.id}
+  `;
+  assert.equal(failedGrant.count, 0n);
+  stripe.status = 'active';
+  await webhook('customer.subscription.updated').expect(200);
+
+  for (let index = 0; index < 3; index++) await patch('resume').expect(200);
   await patch('resume').expect(429);
 
   await request(app).post(`/api/v1/admin/users/${userId}/cancel-subscription`).set('Authorization', admin).expect(200);

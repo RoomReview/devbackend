@@ -42,7 +42,7 @@ describe('Awin API response parsing', () => {
             status: JSON.parse(String(request.init?.body)).filters.status,
             type: 'all',
           },
-          pagination: { page: 1, pageSize: 200 },
+          pagination: { page: 1, pageSize: 50 },
         });
       }
       assert.deepEqual(

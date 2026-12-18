@@ -12,8 +12,8 @@ dist
 # Local RoomReview QA and demo materials
 /.roomreview-dev-data/
 /docs/room-review/BIBLE.md
+/docs/room-review/DEPLOYMENT_NOTES.md
 /docs/room-review/QA_RUNBOOK.md
-/docs/room-review/QA_SCENARIOS.md
 /docs/room-review/RoomReview-Client-Demo.md
 /docs/room-review/DEV_DEMO_DATA.md
 /docs/room-review/demo-analytics-tables.sql

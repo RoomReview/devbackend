@@ -22,6 +22,7 @@
     "format:check": "prettier --check \"src/**/*.ts\"",
     "test": "node scripts/run-tests.mjs --experimental-test-coverage **/*test.ts",
     "test:integration": "node scripts/run-tests.mjs --experimental-test-coverage src/services/payment.integration.test.ts src/services/score-report.integration.test.ts",
+    "test:stripe:sandbox": "node --env-file=.env.stripe-sandbox --import tsx --test scripts/stripe-sandbox.spec.ts",
     "test:watch": "tsx --experimental-test-coverage --watch --test **/*test.ts",
     "prisma:generate": "node scripts/migrate.mjs generate",
     "prisma:init": "node scripts/migrate.mjs init",

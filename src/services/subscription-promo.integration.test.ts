@@ -158,10 +158,16 @@ it('manages promo eligibility, applies a one-invoice coupon and records a paid r
   assert.equal((await promo()).redemptionCount, 1);
   const renewalStart = currentPeriodEnd;
   currentPeriodEnd += 86_400;
-  await webhook('invoice.paid', {
+  const renewal = {
     id: `in_${randomUUID()}`, billing_reason: 'subscription_cycle', subscription: subscriptionId, amount_paid: 3500, currency: 'gbp',
     lines: { data: [{ type: 'subscription', period: { start: renewalStart, end: currentPeriodEnd } }] },
-  }).expect(200);
+  };
+  await webhook('invoice.paid', renewal).expect(200);
+  await webhook('invoice.paid', renewal).expect(200);
+  const periods = await prisma.$queryRaw<Array<{ allowance: number }>>`
+    SELECT allowance FROM subscription_report_periods WHERE stripe_invoice_id = ${renewal.id}
+  `;
+  assert.deepEqual(periods, [{ allowance: 10 }]);
   assert.equal((await promo()).redemptionCount, 1);
   assert.equal(couponForms.length, 1);
   await patch({ active: true }).expect(200);
